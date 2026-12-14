@@ -1,0 +1,11 @@
+MatCommon {
+ Color 0 0 0 1
+ Emissive 1 1 1 1
+ EmissiveLV -9.75
+ CastShadow 0
+ ReceiveShadow 0
+ BlendMode Additive
+ Sort translucent
+ SortBias 15
+ NoDecals 1
+}

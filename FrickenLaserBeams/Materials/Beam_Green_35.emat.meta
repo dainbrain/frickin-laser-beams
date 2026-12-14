@@ -1,0 +1,17 @@
+MetaFileClass {
+ Name "{AFF1ED0BC0EE5A46}FrickenLaserBeams/Materials/Beam_Green_35.emat"
+ Configurations {
+  EMATResourceClass PC {
+  }
+  EMATResourceClass XBOX_ONE : PC {
+  }
+  EMATResourceClass XBOX_SERIES : PC {
+  }
+  EMATResourceClass PS4 : PC {
+  }
+  EMATResourceClass PS5 : PC {
+  }
+  EMATResourceClass HEADLESS : PC {
+  }
+ }
+}
