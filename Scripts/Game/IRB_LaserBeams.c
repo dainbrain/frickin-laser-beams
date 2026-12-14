@@ -7,8 +7,8 @@
 // laser device so the engine moves them with the weapon every frame for free:
 //   - core: thin dim cylinder along the bright part (soft near the rifle, no NOD bloom)
 //   - two cones pointing away from the point of the beam closest to this client's camera, so the
-//     beam keeps about the same on-screen thickness everywhere: never shrinking below a pixel
-//     (dots) and never fat near a far-away viewer (bloom)
+//     beam keeps about the same on-screen thickness everywhere, at any zoom: never shrinking below
+//     a pixel (dots), never fat near a far-away viewer (bloom) or through binoculars and scopes
 //   - fade: many sections over the second half of the rated range, each a little dimmer, the last
 //     narrowing to a point, so the beam fades out (IR high 2 km / low 600 m like a PEQ-15)
 // Materials are our own additive glow (see-through like real beam scatter, no shadows), in
@@ -410,6 +410,7 @@ class IRB_LaserBeams
 	protected static ref TraceParam s_Trace = new TraceParam();
 	protected static ref map<string, ref Resource> s_mMeshes = new map<string, ref Resource>(); // must outlive SetObject, or the engine frees the mesh
 	protected static float s_fNextDebug;
+	protected static float s_fPixel = BEAM_PIXEL; // BEAM_PIXEL scaled down by the current zoom
 
 	//------------------------------------------------------------------------------------------------
 	static void RegisterDevice(RHS_LightDevice device)
@@ -529,6 +530,36 @@ class IRB_LaserBeams
 	}
 
 	//------------------------------------------------------------------------------------------------
+	//! < 1 while zoomed (binoculars, scopes, vehicle optics): current view FOV vs the player's normal
+	//! first-person FOV, so the beam keeps its on-screen width instead of being magnified. Never > 1.
+	protected static float ZoomScale(IEntity character)
+	{
+		CameraManager cm = GetGame().GetCameraManager();
+		if (!cm || !cm.CurrentCamera())
+			return 1;
+
+		float fov = cm.CurrentCamera().GetVerticalFOV();
+
+		// picture-in-picture scope: the zoomed image comes from the scope's own camera
+		if (character)
+		{
+			BaseWeaponManagerComponent wm = BaseWeaponManagerComponent.Cast(character.FindComponent(BaseWeaponManagerComponent));
+			if (wm)
+			{
+				SCR_2DPIPSightsComponent pip = SCR_2DPIPSightsComponent.Cast(wm.GetCurrentSights());
+				if (pip && pip.IsPIPEnabled() && pip.GetPIPCamera())
+					fov = pip.GetPIPCamera().GetVerticalFOV();
+			}
+		}
+
+		float normal = cm.GetFirstPersonFOV();
+		if (fov <= 0 || normal <= 0)
+			return 1;
+
+		return Math.Min(1, Math.Tan(fov * 0.5 * Math.DEG2RAD) / Math.Tan(normal * 0.5 * Math.DEG2RAD));
+	}
+
+	//------------------------------------------------------------------------------------------------
 	protected static void Tick()
 	{
 		BaseWorld world = GetGame().GetWorld();
@@ -544,6 +575,7 @@ class IRB_LaserBeams
 		IEntity localChar = pc.GetControlledEntity();
 		vector cam[4];
 		world.GetCurrentCamera(cam);
+		s_fPixel = BEAM_PIXEL * ZoomScale(localChar);
 		int beams = 0;
 		bool dbg = DEBUG && world.GetWorldTime() >= s_fNextDebug;
 		if (dbg)
@@ -562,7 +594,7 @@ class IRB_LaserBeams
 		}
 
 		if (dbg)
-			Print("[IRB] tick: devices=" + s_aDevices.Count() + " beams=" + beams + " nvOn=" + nvOn);
+			Print("[IRB] tick: devices=" + s_aDevices.Count() + " beams=" + beams + " nvOn=" + nvOn + " zoom=" + (BEAM_PIXEL / s_fPixel));
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -696,8 +728,8 @@ class IRB_LaserBeams
 		float t0 = Math.Clamp(camAlong, start, brightEnd);
 		PlaceCyl(parts[first + PART_CORE], lightLocal[3], fwd, right, up, start, brightEnd, Width(camPos, mat[3], dir, camAlong, start, brightEnd));
 		vector apex = lightLocal[3] + fwd * t0;
-		PlaceCone(parts[first + PART_CONE_FWD], apex, fwd, right, up, brightEnd - t0, BEAM_PIXEL);
-		PlaceCone(parts[first + PART_CONE_BACK], apex, fwd * -1, right, up, t0 - start, BEAM_PIXEL);
+		PlaceCone(parts[first + PART_CONE_FWD], apex, fwd, right, up, brightEnd - t0, s_fPixel);
+		PlaceCone(parts[first + PART_CONE_BACK], apex, fwd * -1, right, up, t0 - start, s_fPixel);
 
 		// fade sections, each one level dimmer; the last narrows to a point. All cut at the hit.
 		float from = brightEnd;
@@ -726,7 +758,7 @@ class IRB_LaserBeams
 	protected static float Width(vector camPos, vector origin, vector dir, float camAlong, float from, float to)
 	{
 		float t = Math.Clamp(camAlong, from, to);
-		return Math.Max(BEAM_WIDTH, vector.Distance(camPos, origin + dir * t) * BEAM_PIXEL);
+		return Math.Max(BEAM_WIDTH, vector.Distance(camPos, origin + dir * t) * s_fPixel);
 	}
 
 	//------------------------------------------------------------------------------------------------
