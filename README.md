@@ -24,7 +24,7 @@ Separate small mods, so this one keeps RHS as its only requirement. Each needs t
 | Frickin Laser Beams - AC-130 compat | The AC-130U Spooky laser leaves from its real aperture. Console TV mode sees IR beams, WHOT/BHOT don't. Needs the SOFLAM compat. |
 | Frickin Laser Beams - GRS NVGs compat | GRS goggles count as night vision. |
 | Frickin Laser Beams - RVX compat | A beam and target sparkle for every RVX laser spot (A-10, AAWS pods, RVX handheld designators). A targeting pod in TV mode shows IR beams on its MFD picture only. |
-| Frickin Laser Beams - WCS compat | A beam and target sparkle for WCS handheld laser designators. WCS sensor views and sights: night-vision modes see IR beams, thermal doesn't. WCS thermal goggles don't. |
+| Frickin Laser Beams - WCS compat | A beam and target sparkle for WCS handheld laser designators, and an IR pointer from AH-64D / AH-6M sights to their designated target for buddy sparkle. WCS sensor views and sights: night-vision modes see IR beams, thermal doesn't. WCS thermal goggles don't. |
 
 ## Multiplayer
 
