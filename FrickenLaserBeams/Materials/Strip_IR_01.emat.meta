@@ -1,0 +1,7 @@
+MetaFileClass {
+ Name "{A459CBF2A86A2E09}FrickenLaserBeams/Materials/Strip_IR_01.emat"
+ Configurations {
+  EMATResourceClass PC {
+  }
+ }
+}

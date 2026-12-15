@@ -1,0 +1,13 @@
+MatCommon {
+ Color 0 0 0 1
+ Emissive 1 0.03 0.02 1
+ EmissiveLV 0
+ ApplyAlbedoToEmissive 1
+ CastShadow 0
+ ReceiveShadow 0
+ BlendMode Additive
+ Sort translucent
+ SortBias 15
+ NoDecals 1
+ AlbedoMap "{0527CB02C7768A1F}FrickenLaserBeams/Textures/Beam_Ramp.edds"
+}
