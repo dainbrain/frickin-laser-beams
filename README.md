@@ -1,17 +1,28 @@
-# Fricken' Laser Beams
+# Frickin Laser Beams
 
 Arma Reforger mod that gives every laser built on the **RHS: Status Quo** light system a visible beam, so IR lasers are actually usable for lasing targets and deconfliction.
 
 - **IR lasers**: faint, see-through beam through night vision (RHS NVGs, NV-System, or any mod using base-game night-vision gadgets), tinted by the NODs like the rest of the scene. Visible to you, other players and aircraft.
-- **Visible lasers**: red or green beam shown to everyone.
+- **Visible lasers**: red or green beam shown to everyone at night. It fades out around sunrise and is hidden in daylight, then fades back in after sunset.
 - **Low / high power**: on lasers with both IR modes, high power is brighter. Detected from RHS's own light settings, not names.
 - **Realistic range**: the beam fades out smoothly over the second half of its rated range. IR high power 2 km and low power 600 m (AN/PEQ-15 specs), visible lasers 1 km.
 - Works with any mod's lasers that use `RHS_LightDevice` (RHS PEQs, NGAL, LTSU, PERST, Bundeswehr LLM01, WCS NcSTAR, ...). Lasers are detected by their narrow cone, not by name.
 - Also lets RHS IR dots show through NV-System goggles.
+- **Sensors** (with the compat mods below): a TV / night-vision sensor view shows IR beams without NODs; a thermal view shows none, since near-IR lasers don't show on thermal.
 
 ## Requirements
 
 RHS: Status Quo. Nothing else: beam meshes are built in script, and the glow materials ship with this mod.
+
+## Compat mods
+
+Separate small mods, so this one keeps RHS as its only requirement. Each needs this mod plus the mod it bridges.
+
+| Mod | Adds |
+|---|---|
+| Frickin Laser Beams - SOFLAM compat | A beam and target sparkle for every SOFLAM designation (SOFLAM Integration Core). NV mode of GTG devices sees IR beams, thermal doesn't. |
+| Frickin Laser Beams - AC-130 compat | The AC-130U Spooky laser leaves from its real aperture. Console TV mode sees IR beams, WHOT/BHOT don't. Needs the SOFLAM compat. |
+| Frickin Laser Beams - GRS NVGs compat | GRS goggles count as night vision. |
 
 ## Multiplayer
 
@@ -19,7 +30,7 @@ Each client draws the beams locally from laser state RHS already replicates, so 
 
 ## Performance
 
-A few small meshes per active laser, attached to the laser so the engine moves them every frame. Script only re-measures beam length (one raycast per active laser) every 50 ms. Nothing runs on the dedicated server.
+A few small meshes per active laser, attached to the laser so the engine moves them every frame. Script only re-measures beam length (one raycast per active laser) every 50 ms, and drops to a check every 250 ms while no beam is showing. Lasers from compat mods are re-placed every frame while one is on, because they are not attached to anything. Nothing runs on the dedicated server.
 
 ## Tuning
 
@@ -28,8 +39,20 @@ Constants at the top of `IRB_LaserBeams` in `Scripts/Game/IRB_LaserBeams.c`:
 - `LEVEL_IR_HIGH`, `LEVEL_IR_LOW`, `LEVEL_VISIBLE`: brightness (+4 = half as bright)
 - `RANGE_IR_HIGH`, `RANGE_IR_LOW`, `RANGE_VISIBLE`, `FADE_START`: rated range and where the fade begins
 - `BEAM_PIXEL`: on-screen thickness
+- `DAY_FADE_HOURS`, `DAY_FADE_LEVELS`: how long and how far visible beams fade around sunset and sunrise
+- `SPARKLE_BRIGHTER`, `SPARKLE_PIXELS`: the target sparkle of compat-mod lasers
 
-Materials live in `FrickenLaserBeams/Materials/` (additive glow, one file per brightness level and colour).
+Materials live in `FrickenLaserBeams/Materials/` (additive glow, one file per brightness level and colour), listed in `Scripts/Game/IRB_Materials.c`.
+
+## Writing a compat mod
+
+Depend on this mod and the mod you bridge, then register once per game start on the client (for example from a modded `ArmaReforgerScripted.OnGameStart`):
+
+- `IRB_Viewer`: override `GetView()` to say what the local player is looking through: `IRB_EView.SEES_IR` (TV, CCD, night vision), `IRB_EView.NO_IR` (thermal) or `IRB_EView.NONE` (not in use). Optionally override `GetCamera()` when the picture comes from a separate sensor camera. Register with `IRB_LaserBeams.RegisterViewer()`.
+- `IRB_LaserSource`: override `CollectLasers()` and call `IRB_LaserBeams.AddLaser(emitter, spot)` for each active laser, or `AddSpot(spot)` when only the spot is known. Register with `IRB_LaserBeams.RegisterSource()`.
+- Night-vision goggles from another mod: mod `IRB_LaserBeams.OtherNVOn()` to return true while they are on.
+
+Use laser state the other mod already syncs to clients, so nothing new goes over the network.
 
 ## Credits
 

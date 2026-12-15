@@ -1,4 +1,4 @@
-// Fricken' Laser Beams - gives every laser built on the RHS light system a visible beam.
+// Frickin Laser Beams - gives every laser built on the RHS light system a visible beam.
 //
 // Why: RHS lasers only show a beam through volumetric fog scattering, so on clear
 // nights the beam is invisible: useless for lasing targets or deconfliction.
@@ -11,8 +11,7 @@
 //     a pixel (dots), never fat near a far-away viewer (bloom) or through binoculars and scopes
 //   - fade: many sections over the second half of the rated range, each a little dimmer, the last
 //     narrowing to a point, so the beam fades out (IR high 2 km / low 600 m like a PEQ-15)
-// Materials are our own additive glow (see-through like real beam scatter, no shadows), in
-// brightness levels: each level is half as bright as the one before.
+// Materials (IRB_Materials) are our own additive glow: see-through like real beam scatter, no shadows.
 // Script only re-measures the beam length (one raycast) every TICK_MS.
 // Method credit: IZLID / Tonic (stretch a mesh to the hit point).
 //
@@ -21,14 +20,68 @@
 // IR lasers show only through this client's night vision (RHS NVGs, or any base-game
 // NIGHT_VISION gadget such as NV-System); visible lasers show to everyone.
 // Devices with two IR lasers: the brighter one (RHS LV) is high power.
+// Visible (red/green) beams fade out around sunset/sunrise and are hidden in daylight.
+//
+// Hooks for compat mods (no dependency the other way):
+//   - IRB_Viewer: "the local player is looking through a sensor" - TV/CCD/NV sees IR beams,
+//     thermal sees no beams at all (near-IR lasers don't show on thermal), even with NODs on.
+//   - IRB_LaserSource: lasers from other systems (designators, targeting pods) drawn as a beam
+//     from the emitter plus a sparkle on the spot, IR only.
+// Beams are world objects, so what shows is decided per client, not per camera.
 //
 // Client-side visual only. Must still be on the server mod list so clients load it.
 
+enum IRB_EView
+{
+	NONE,    // no sensor in use: the player's own NODs decide
+	SEES_IR, // TV / CCD / NV sensor: IR beams show
+	NO_IR    // thermal etc.: no beams at all
+}
+
+enum IRB_ELaserKind
+{
+	NONE,
+	IR_LOW,  // IR: shown only through this client's night vision
+	IR_HIGH,
+	VISIBLE  // shown to everyone, coloured like the laser
+}
+
+//! Compat mods: subclass and register once on the client (IRB_LaserBeams.RegisterViewer).
+//! Reports what the local player is looking through right now.
+class IRB_Viewer
+{
+	IRB_EView GetView()
+	{
+		return IRB_EView.NONE;
+	}
+
+	//! Optional: the sensor camera, so beams keep their thin look at its position and zoom.
+	//! false = use the screen camera.
+	bool GetCamera(out vector pos, out float fovDeg)
+	{
+		return false;
+	}
+}
+
+//! Compat mods: subclass and register once on the client (IRB_LaserBeams.RegisterSource).
+class IRB_LaserSource
+{
+	//! Called while the local player can see IR: every frame while any laser is on, a few times a
+	//! second otherwise. For each active laser call IRB_LaserBeams.AddLaser(emitter, spot), or
+	//! AddSpot(spot) when the emitter isn't known here. Keep the order stable from call to call.
+	void CollectLasers()
+	{
+	}
+}
+
 modded class RHS_LightDevice
 {
-	// parallel to m_aLightEntities; filled on first use
-	protected ref array<int> m_aIRB_Kind; // IRB_LaserBeams.KIND_*
+	// parallel to m_aLightEntities; null until the lights exist and are classified
+	protected ref array<IRB_ELaserKind> m_aIRB_Kind;
+	protected ref array<bool> m_aIRB_Shown;
 	protected ref array<IEntity> m_aIRB_Beam; // IRB_LaserBeams.PART_COUNT per light
+	protected int m_iIRB_DayShift;            // daylight dimming the visible beams were built with
+	protected bool m_bIRB_NoLasers;           // classified and none of the lights is a laser
 
 	override void EOnInit(IEntity owner)
 	{
@@ -38,40 +91,72 @@ modded class RHS_LightDevice
 
 	override void OnDelete(IEntity owner)
 	{
-		IRB_DeleteBeams();
+		if (m_aIRB_Kind)
+		{
+			for (int i = 0; i < m_aIRB_Kind.Count(); i++)
+			{
+				IRB_DeleteLaser(i);
+			}
+		}
 		super.OnDelete(owner);
 	}
 
-	void IRB_DeleteBeams()
+	//! Flashlights etc.: nothing here will ever get a beam
+	bool IRB_HasNoLasers()
 	{
-		if (!m_aIRB_Beam)
+		return m_bIRB_NoLasers;
+	}
+
+	protected void IRB_DeleteLaser(int idx)
+	{
+		int first = idx * IRB_LaserBeams.PART_COUNT;
+		for (int p = first; p < first + IRB_LaserBeams.PART_COUNT; p++)
+		{
+			if (m_aIRB_Beam[p])
+				SCR_EntityHelper.DeleteEntityAndChildren(m_aIRB_Beam[p]);
+			m_aIRB_Beam[p] = null;
+		}
+		m_aIRB_Shown[idx] = false;
+	}
+
+	protected void IRB_HideLaser(int idx)
+	{
+		if (!m_aIRB_Shown[idx])
 			return;
 
-		foreach (IEntity beam : m_aIRB_Beam)
+		int first = idx * IRB_LaserBeams.PART_COUNT;
+		for (int p = first; p < first + IRB_LaserBeams.PART_COUNT; p++)
 		{
-			if (beam)
-				SCR_EntityHelper.DeleteEntityAndChildren(beam);
+			if (m_aIRB_Beam[p])
+				m_aIRB_Beam[p].ClearFlags(EntityFlags.VISIBLE, true);
 		}
-		m_aIRB_Beam = null;
-		m_aIRB_Kind = null;
+		m_aIRB_Shown[idx] = false;
 	}
 
 	//! Classify lights once: lasers vs not, and low/high power among IR lasers
 	protected void IRB_InitKinds()
 	{
+		if (m_aLightEntities.IsEmpty())
+			return; // lights not created yet: try again next tick
+
 		m_aIRB_Kind = {};
+		m_aIRB_Shown = {};
 		m_aIRB_Beam = {};
+		m_bIRB_NoLasers = true;
 		float maxIRLV = -1000;
 		int irCount = 0;
 		foreach (RHS_LightEntity l : m_aLightEntities)
 		{
-			int kind = IRB_LaserBeams.LaserKind(l);
-			if (kind == IRB_LaserBeams.KIND_IR_HIGH)
+			IRB_ELaserKind kind = IRB_LaserBeams.LaserKind(l);
+			if (kind != IRB_ELaserKind.NONE)
+				m_bIRB_NoLasers = false;
+			if (kind == IRB_ELaserKind.IR_HIGH)
 			{
 				irCount++;
 				maxIRLV = Math.Max(maxIRLV, IRB_LaserBeams.DefaultLV(l));
 			}
 			m_aIRB_Kind.Insert(kind);
+			m_aIRB_Shown.Insert(false);
 			for (int p = 0; p < IRB_LaserBeams.PART_COUNT; p++)
 			{
 				m_aIRB_Beam.Insert(null);
@@ -84,38 +169,50 @@ modded class RHS_LightDevice
 
 		for (int i = 0; i < m_aIRB_Kind.Count(); i++)
 		{
-			if (m_aIRB_Kind[i] == IRB_LaserBeams.KIND_IR_HIGH && IRB_LaserBeams.DefaultLV(m_aLightEntities[i]) < maxIRLV)
-				m_aIRB_Kind[i] = IRB_LaserBeams.KIND_IR_LOW;
+			if (m_aIRB_Kind[i] == IRB_ELaserKind.IR_HIGH && IRB_LaserBeams.DefaultLV(m_aLightEntities[i]) < maxIRLV)
+				m_aIRB_Kind[i] = IRB_ELaserKind.IR_LOW;
 		}
 	}
 
 	//! Update beams of this device. Returns beams shown.
-	int IRB_Update(BaseWorld world, bool nvOn, IEntity localChar, vector camPos, bool dbg)
+	int IRB_Update(BaseWorld world, bool nvOn, bool visibleOn, vector camPos, bool dbg)
 	{
 		if (!m_aIRB_Kind)
+		{
 			IRB_InitKinds();
+			if (!m_aIRB_Kind)
+				return 0;
+		}
+
+		// daylight dimming changed: visible beams are rebuilt with the new brightness
+		int shift = IRB_LaserBeams.DayShift();
+		bool rebuildVisible = shift != m_iIRB_DayShift;
+		m_iIRB_DayShift = shift;
 
 		int shown = 0;
-		for (int idx = 0; idx < m_aLightEntities.Count(); idx++)
+		for (int idx = 0; idx < m_aIRB_Kind.Count(); idx++)
 		{
-			if (!m_aIRB_Kind.IsIndexValid(idx) || m_aIRB_Kind[idx] == IRB_LaserBeams.KIND_NONE)
+			IRB_ELaserKind kind = m_aIRB_Kind[idx];
+			if (kind == IRB_ELaserKind.NONE || !m_aLightEntities.IsIndexValid(idx))
 				continue;
 
-			int kind = m_aIRB_Kind[idx];
+			if (rebuildVisible && kind == IRB_ELaserKind.VISIBLE)
+				IRB_DeleteLaser(idx);
+
 			RHS_LightEntity light = m_aLightEntities[idx];
 			int first = idx * IRB_LaserBeams.PART_COUNT;
 			bool active = IRB_IsLightActive(idx);
 
 			if (dbg && m_bIsTurnedOn && light)
-				Print("[IRB] " + light.GetPrefabData().GetPrefabName() + " kind=" + kind + " active=" + active + " rhsEnabled=" + light.IsEnabled() + " nvOn=" + nvOn + " beam=" + (m_aIRB_Beam[first] != null));
+				Print("[IRB] " + light.GetPrefabData().GetPrefabName() + " kind=" + kind + " active=" + active + " rhsEnabled=" + light.IsEnabled() + " nvOn=" + nvOn + " visibleOn=" + visibleOn + " beam=" + (m_aIRB_Beam[first] != null));
 
-			if (!light || (kind != IRB_LaserBeams.KIND_VISIBLE && !nvOn) || !active)
+			bool seen = visibleOn;
+			if (kind != IRB_ELaserKind.VISIBLE)
+				seen = nvOn;
+
+			if (!light || !seen || !active)
 			{
-				for (int h = first; h < first + IRB_LaserBeams.PART_COUNT; h++)
-				{
-					if (m_aIRB_Beam[h])
-						m_aIRB_Beam[h].ClearFlags(EntityFlags.VISIBLE, true);
-				}
+				IRB_HideLaser(idx);
 				continue;
 			}
 
@@ -129,10 +226,14 @@ modded class RHS_LightDevice
 						ok = false;
 				}
 				if (!ok)
+				{
+					IRB_DeleteLaser(idx); // no half-built beams
 					continue;
+				}
 			}
 
-			IRB_LaserBeams.Stretch(world, GetOwner(), light, kind, m_aIRB_Beam, first, camPos, light.GetRootParent() == localChar);
+			IRB_LaserBeams.Stretch(world, GetOwner(), light, kind, m_aIRB_Beam, first, camPos);
+			m_aIRB_Shown[idx] = true;
 			shown++;
 		}
 		return shown;
@@ -174,13 +275,21 @@ class IRB_LaserBeams
 	static const float BEAM_START = -0.02;  // m from the emitter; negative starts inside the laser body so there's no gap
 	static const float LASER_MAX_CONE = 1;  // deg, lights narrower than this are lasers (RHS lasers ~0.03, illuminators 15+)
 	static const int   TICK_MS    = 50;     // beam length re-measured this often (position follows the gun every frame regardless)
+	static const int   IDLE_TICKS = 5;      // while no beam is showing anywhere, only check every this many ticks
 	static const bool  DEBUG      = false;  // log status every 2 s
-	// ----------------------------------------
 
-	static const int KIND_NONE    = 0;
-	static const int KIND_IR_LOW  = 1; // IR: shown only through this client's night vision
-	static const int KIND_IR_HIGH = 2;
-	static const int KIND_VISIBLE = 3; // shown to everyone, coloured like the laser
+	// visible (red/green) beams vs daylight: hidden from sunrise to sunset, fading in over this long after
+	// sunset (and out before sunrise), DAY_FADE_LEVELS levels dimmer at the sunset end
+	static const float DAY_FADE_HOURS  = 0.75;
+	static const int   DAY_FADE_LEVELS = 12;
+
+	// lasers from other systems (compat mods: designators, targeting pods)
+	static const int   SPARKLE_BRIGHTER = 8;    // spot sparkle is this many levels brighter than the beam
+	static const float SPARKLE_PIXELS   = 5;    // spot sparkle size, in beam widths
+	static const float SPARKLE_MIN      = 0.05; // m, smallest sparkle up close
+	static const float SPOT_SMOOTH_S    = 0.1;  // s, the spot glides to each new report (sources report only a few times a second)
+	static const float SPOT_SNAP        = 30;   // m, a jump this big is a new target: no glide
+	// ----------------------------------------
 
 	// mesh parts per laser
 	static const int PART_CORE      = 0;
@@ -189,228 +298,34 @@ class IRB_LaserBeams
 	static const int PART_FADE      = 3; // first of FADE_STEPS fade sections; the last narrows to a point
 	static const int PART_COUNT     = 15; // PART_FADE + FADE_STEPS
 
-	static const int MESH_SIDES = 6;
+	// mesh parts per outside laser (world space, no fade: designators reach the spot at full strength)
+	static const int EXT_SPARKLE = 3; // after PART_CORE, PART_CONE_FWD, PART_CONE_BACK
+	static const int EXT_PARTS   = 4;
 
-	// our additive glow materials: level i = EmissiveLV 3 - i/4 (each level ~16% dimmer, 4 levels = half)
-	static const ref array<ResourceName> MAT_IR = {
-		"{9808EF9C213EDF5B}FrickenLaserBeams/Materials/Beam_IR_00.emat",
-		"{9BB1192FE97B11BF}FrickenLaserBeams/Materials/Beam_IR_01.emat",
-		"{1FD38A1ED6B1D199}FrickenLaserBeams/Materials/Beam_IR_02.emat",
-		"{9B1C54E81B4AF606}FrickenLaserBeams/Materials/Beam_IR_03.emat",
-		"{B06F9E70D877A1F8}FrickenLaserBeams/Materials/Beam_IR_04.emat",
-		"{61A2A9243403C736}FrickenLaserBeams/Materials/Beam_IR_05.emat",
-		"{291038379F7B8146}FrickenLaserBeams/Materials/Beam_IR_06.emat",
-		"{67526383CEBC7C52}FrickenLaserBeams/Materials/Beam_IR_07.emat",
-		"{AFB83079D12512E4}FrickenLaserBeams/Materials/Beam_IR_08.emat",
-		"{D05F5A4826968364}FrickenLaserBeams/Materials/Beam_IR_09.emat",
-		"{CAB67E492DA9FD2F}FrickenLaserBeams/Materials/Beam_IR_10.emat",
-		"{ABC6773B24079030}FrickenLaserBeams/Materials/Beam_IR_11.emat",
-		"{ABE6E22ED0B6C06D}FrickenLaserBeams/Materials/Beam_IR_12.emat",
-		"{D126093AC0BB7EB2}FrickenLaserBeams/Materials/Beam_IR_13.emat",
-		"{42234BA776FF6714}FrickenLaserBeams/Materials/Beam_IR_14.emat",
-		"{F299FA763A136E95}FrickenLaserBeams/Materials/Beam_IR_15.emat",
-		"{3AD08AE44613C4FC}FrickenLaserBeams/Materials/Beam_IR_16.emat",
-		"{E56366967FAA76B5}FrickenLaserBeams/Materials/Beam_IR_17.emat",
-		"{0636E265489E1634}FrickenLaserBeams/Materials/Beam_IR_18.emat",
-		"{61A7AE060222B6DE}FrickenLaserBeams/Materials/Beam_IR_19.emat",
-		"{7685A763F502FCF7}FrickenLaserBeams/Materials/Beam_IR_20.emat",
-		"{237795C0E54EDF70}FrickenLaserBeams/Materials/Beam_IR_21.emat",
-		"{06E2DA2E64320461}FrickenLaserBeams/Materials/Beam_IR_22.emat",
-		"{A3BCE49D26C8802F}FrickenLaserBeams/Materials/Beam_IR_23.emat",
-		"{04C7EAE3ACA9189C}FrickenLaserBeams/Materials/Beam_IR_24.emat",
-		"{00F34649F768DAED}FrickenLaserBeams/Materials/Beam_IR_25.emat",
-		"{1308A5ADEE3C8DBE}FrickenLaserBeams/Materials/Beam_IR_26.emat",
-		"{CC218DBA606F664F}FrickenLaserBeams/Materials/Beam_IR_27.emat",
-		"{63003C694BA3D72F}FrickenLaserBeams/Materials/Beam_IR_28.emat",
-		"{BE70B26D7D7B3398}FrickenLaserBeams/Materials/Beam_IR_29.emat",
-		"{A821E1C58DB75020}FrickenLaserBeams/Materials/Beam_IR_30.emat",
-		"{88B57E034835E680}FrickenLaserBeams/Materials/Beam_IR_31.emat",
-		"{905B40928ED7643A}FrickenLaserBeams/Materials/Beam_IR_32.emat",
-		"{235132E18B300969}FrickenLaserBeams/Materials/Beam_IR_33.emat",
-		"{254CCDAE9CFC0855}FrickenLaserBeams/Materials/Beam_IR_34.emat",
-		"{3E29655B03596200}FrickenLaserBeams/Materials/Beam_IR_35.emat",
-		"{2A95EC0A6E7870BE}FrickenLaserBeams/Materials/Beam_IR_36.emat",
-		"{28AFF849F1F220D0}FrickenLaserBeams/Materials/Beam_IR_37.emat",
-		"{6B7392505A6D3E36}FrickenLaserBeams/Materials/Beam_IR_38.emat",
-		"{BE002FFB649B9EBA}FrickenLaserBeams/Materials/Beam_IR_39.emat",
-		"{F07DB442B0F4BAAA}FrickenLaserBeams/Materials/Beam_IR_40.emat",
-		"{0D978C683A7A657F}FrickenLaserBeams/Materials/Beam_IR_41.emat",
-		"{28F084D4D3CBBC6F}FrickenLaserBeams/Materials/Beam_IR_42.emat",
-		"{BB11CDABAE8CEF8D}FrickenLaserBeams/Materials/Beam_IR_43.emat",
-		"{D2F75064793D6DB2}FrickenLaserBeams/Materials/Beam_IR_44.emat",
-		"{F9551F7382694961}FrickenLaserBeams/Materials/Beam_IR_45.emat",
-		"{CABCB7BFF2407F22}FrickenLaserBeams/Materials/Beam_IR_46.emat",
-		"{3B3A7745D5F464CE}FrickenLaserBeams/Materials/Beam_IR_47.emat",
-		"{756D522D466B2B02}FrickenLaserBeams/Materials/Beam_IR_48.emat",
-		"{BF4B05308047EA61}FrickenLaserBeams/Materials/Beam_IR_49.emat",
-		"{4095084DA23714A7}FrickenLaserBeams/Materials/Beam_IR_50.emat",
-		"{DD2151442C4C261C}FrickenLaserBeams/Materials/Beam_IR_51.emat",
-		"{D2C6CC8B8635B6A4}FrickenLaserBeams/Materials/Beam_IR_52.emat",
-		"{E500A85DA1893B8F}FrickenLaserBeams/Materials/Beam_IR_53.emat",
-		"{F020500D4DC67548}FrickenLaserBeams/Materials/Beam_IR_54.emat",
-		"{5C093F7D98F8E7A1}FrickenLaserBeams/Materials/Beam_IR_55.emat",
-		"{CCDC33940DAADB57}FrickenLaserBeams/Materials/Beam_IR_56.emat",
-		"{27A7831980FA33A7}FrickenLaserBeams/Materials/Beam_IR_57.emat",
-		"{A70F0F38C28E81EB}FrickenLaserBeams/Materials/Beam_IR_58.emat",
-		"{2A282044C0BD9002}FrickenLaserBeams/Materials/Beam_IR_59.emat",
-		"{165B6D321496334F}FrickenLaserBeams/Materials/Beam_IR_60.emat",
-		"{1219F2B077FC85B0}FrickenLaserBeams/Materials/Beam_IR_61.emat",
-		"{5D2981E13C7B116E}FrickenLaserBeams/Materials/Beam_IR_62.emat",
-		"{24925E84212BE62F}FrickenLaserBeams/Materials/Beam_IR_63.emat",
-		"{CE124E7E9A309AE6}FrickenLaserBeams/Materials/Beam_IR_64.emat",
-		"{D6D4DDD4E606BDD3}FrickenLaserBeams/Materials/Beam_IR_65.emat",
-		"{F88BAE899759A9DB}FrickenLaserBeams/Materials/Beam_IR_66.emat",
-		"{7F144002FD307234}FrickenLaserBeams/Materials/Beam_IR_67.emat",
-		"{0CD674D1655EA587}FrickenLaserBeams/Materials/Beam_IR_68.emat"
-	};
-	static const ref array<ResourceName> MAT_RED = {
-		"{3FE5E4B2566882CF}FrickenLaserBeams/Materials/Beam_Red_00.emat",
-		"{319E9692951E27AE}FrickenLaserBeams/Materials/Beam_Red_01.emat",
-		"{957C8444DCF6A521}FrickenLaserBeams/Materials/Beam_Red_02.emat",
-		"{C0C20FEA30602D32}FrickenLaserBeams/Materials/Beam_Red_03.emat",
-		"{3A012C576BF47B48}FrickenLaserBeams/Materials/Beam_Red_04.emat",
-		"{996EF3E16C403565}FrickenLaserBeams/Materials/Beam_Red_05.emat",
-		"{B744ED9BCDD1467D}FrickenLaserBeams/Materials/Beam_Red_06.emat",
-		"{7A86636958B87744}FrickenLaserBeams/Materials/Beam_Red_07.emat",
-		"{7EDCB388C57B2DA8}FrickenLaserBeams/Materials/Beam_Red_08.emat",
-		"{1F51293FD48F97F9}FrickenLaserBeams/Materials/Beam_Red_09.emat",
-		"{435314EE3843BD1A}FrickenLaserBeams/Materials/Beam_Red_10.emat",
-		"{85E4571948F6691A}FrickenLaserBeams/Materials/Beam_Red_11.emat",
-		"{B71C8706F1B40227}FrickenLaserBeams/Materials/Beam_Red_12.emat",
-		"{C702ECCEA5DF335D}FrickenLaserBeams/Materials/Beam_Red_13.emat",
-		"{00E2B3F990F577A2}FrickenLaserBeams/Materials/Beam_Red_14.emat",
-		"{240DF1FA97CAB4C4}FrickenLaserBeams/Materials/Beam_Red_15.emat",
-		"{4E8BA60463616AC8}FrickenLaserBeams/Materials/Beam_Red_16.emat",
-		"{E4D2578BBFC02850}FrickenLaserBeams/Materials/Beam_Red_17.emat",
-		"{406239EDA061814C}FrickenLaserBeams/Materials/Beam_Red_18.emat",
-		"{F16E7CCE77F339AD}FrickenLaserBeams/Materials/Beam_Red_19.emat",
-		"{C381D058B1B8E9E2}FrickenLaserBeams/Materials/Beam_Red_20.emat",
-		"{243D9ADDD24ECE35}FrickenLaserBeams/Materials/Beam_Red_21.emat",
-		"{F1E7DDB78E312186}FrickenLaserBeams/Materials/Beam_Red_22.emat",
-		"{0019F7FB248E5F5A}FrickenLaserBeams/Materials/Beam_Red_23.emat",
-		"{FB0066708351A0AB}FrickenLaserBeams/Materials/Beam_Red_24.emat",
-		"{32E2866B9A5EAF86}FrickenLaserBeams/Materials/Beam_Red_25.emat",
-		"{1470664CF53D1316}FrickenLaserBeams/Materials/Beam_Red_26.emat",
-		"{C127DB31B68EF221}FrickenLaserBeams/Materials/Beam_Red_27.emat",
-		"{9D02B9F93334152B}FrickenLaserBeams/Materials/Beam_Red_28.emat",
-		"{966228F6ADE3C074}FrickenLaserBeams/Materials/Beam_Red_29.emat",
-		"{93C5ED9AC39A8029}FrickenLaserBeams/Materials/Beam_Red_30.emat",
-		"{3064A1DAFF6F3217}FrickenLaserBeams/Materials/Beam_Red_31.emat",
-		"{38946A6AC92E041F}FrickenLaserBeams/Materials/Beam_Red_32.emat",
-		"{61EC77229055976B}FrickenLaserBeams/Materials/Beam_Red_33.emat",
-		"{675601613DF24DA6}FrickenLaserBeams/Materials/Beam_Red_34.emat",
-		"{D6300E9A77EB52AB}FrickenLaserBeams/Materials/Beam_Red_35.emat",
-		"{8D2AC0B1B6F05732}FrickenLaserBeams/Materials/Beam_Red_36.emat",
-		"{458AA3FE03294BA0}FrickenLaserBeams/Materials/Beam_Red_37.emat",
-		"{A1A548D72A562E89}FrickenLaserBeams/Materials/Beam_Red_38.emat",
-		"{21304F6636A4402A}FrickenLaserBeams/Materials/Beam_Red_39.emat",
-		"{1C09F7CA69A320AA}FrickenLaserBeams/Materials/Beam_Red_40.emat",
-		"{3E9B8797BDDED471}FrickenLaserBeams/Materials/Beam_Red_41.emat",
-		"{79A111E994141C1E}FrickenLaserBeams/Materials/Beam_Red_42.emat",
-		"{F68211FA76286C2B}FrickenLaserBeams/Materials/Beam_Red_43.emat",
-		"{9292386A27BAC546}FrickenLaserBeams/Materials/Beam_Red_44.emat",
-		"{A3A9ED7F25810B3D}FrickenLaserBeams/Materials/Beam_Red_45.emat",
-		"{97ABAF705CCF264E}FrickenLaserBeams/Materials/Beam_Red_46.emat",
-		"{4CF03556468D127F}FrickenLaserBeams/Materials/Beam_Red_47.emat",
-		"{372189BC600C629D}FrickenLaserBeams/Materials/Beam_Red_48.emat",
-		"{FD10F3EC86930402}FrickenLaserBeams/Materials/Beam_Red_49.emat",
-		"{CECC1C29336C2FAE}FrickenLaserBeams/Materials/Beam_Red_50.emat",
-		"{7C728BD60782EB25}FrickenLaserBeams/Materials/Beam_Red_51.emat",
-		"{191D8BC5AA0B4D92}FrickenLaserBeams/Materials/Beam_Red_52.emat",
-		"{3939CDB40892A77E}FrickenLaserBeams/Materials/Beam_Red_53.emat",
-		"{73773812CFAFE4E4}FrickenLaserBeams/Materials/Beam_Red_54.emat",
-		"{D2F274623B8CD9AC}FrickenLaserBeams/Materials/Beam_Red_55.emat",
-		"{0B35D5803570A90F}FrickenLaserBeams/Materials/Beam_Red_56.emat",
-		"{6741195473661E57}FrickenLaserBeams/Materials/Beam_Red_57.emat",
-		"{F08B7BC1ACB677E0}FrickenLaserBeams/Materials/Beam_Red_58.emat",
-		"{7F2026FFF3FF8D31}FrickenLaserBeams/Materials/Beam_Red_59.emat",
-		"{DBB2C7E11663B25A}FrickenLaserBeams/Materials/Beam_Red_60.emat",
-		"{C3AED6A4F911E084}FrickenLaserBeams/Materials/Beam_Red_61.emat",
-		"{E6675A677AE8B1D4}FrickenLaserBeams/Materials/Beam_Red_62.emat",
-		"{8A0AEC532621DDF6}FrickenLaserBeams/Materials/Beam_Red_63.emat",
-		"{6561E0ADF7A929B2}FrickenLaserBeams/Materials/Beam_Red_64.emat",
-		"{97698481DEDB5EBA}FrickenLaserBeams/Materials/Beam_Red_65.emat",
-		"{57F5ED50A29E8423}FrickenLaserBeams/Materials/Beam_Red_66.emat",
-		"{6D58286B1D8C0367}FrickenLaserBeams/Materials/Beam_Red_67.emat",
-		"{F01906843F391815}FrickenLaserBeams/Materials/Beam_Red_68.emat"
-	};
-	static const ref array<ResourceName> MAT_GREEN = {
-		"{B8E5591787E64996}FrickenLaserBeams/Materials/Beam_Green_00.emat",
-		"{0CA200C144A864D9}FrickenLaserBeams/Materials/Beam_Green_01.emat",
-		"{5C75E4B8DB412C55}FrickenLaserBeams/Materials/Beam_Green_02.emat",
-		"{1440E3661D684634}FrickenLaserBeams/Materials/Beam_Green_03.emat",
-		"{6809C95CAA4CCDE6}FrickenLaserBeams/Materials/Beam_Green_04.emat",
-		"{501C5129104E63A8}FrickenLaserBeams/Materials/Beam_Green_05.emat",
-		"{9048BA3352FA368A}FrickenLaserBeams/Materials/Beam_Green_06.emat",
-		"{3F818C2AE7C6C362}FrickenLaserBeams/Materials/Beam_Green_07.emat",
-		"{78CC43F1A479C0A5}FrickenLaserBeams/Materials/Beam_Green_08.emat",
-		"{DF102DCAE806A07A}FrickenLaserBeams/Materials/Beam_Green_09.emat",
-		"{7ECE38BEC631F2E8}FrickenLaserBeams/Materials/Beam_Green_10.emat",
-		"{BE888F59FCEBAA84}FrickenLaserBeams/Materials/Beam_Green_11.emat",
-		"{758012EA4C800C7D}FrickenLaserBeams/Materials/Beam_Green_12.emat",
-		"{10BEF4F10FA80CA7}FrickenLaserBeams/Materials/Beam_Green_13.emat",
-		"{F78AA992DD6547A9}FrickenLaserBeams/Materials/Beam_Green_14.emat",
-		"{3990C7A51F0C06D5}FrickenLaserBeams/Materials/Beam_Green_15.emat",
-		"{65F8A5AFEFF525C2}FrickenLaserBeams/Materials/Beam_Green_16.emat",
-		"{67B6DDC784FF0256}FrickenLaserBeams/Materials/Beam_Green_17.emat",
-		"{2F82D4148CB3C7A0}FrickenLaserBeams/Materials/Beam_Green_18.emat",
-		"{A44D253A7D6A1CDD}FrickenLaserBeams/Materials/Beam_Green_19.emat",
-		"{F67603C9F29D0326}FrickenLaserBeams/Materials/Beam_Green_20.emat",
-		"{04859A57DC88BA0D}FrickenLaserBeams/Materials/Beam_Green_21.emat",
-		"{D46726932B37D294}FrickenLaserBeams/Materials/Beam_Green_22.emat",
-		"{3CB129A856F1469C}FrickenLaserBeams/Materials/Beam_Green_23.emat",
-		"{82A3C05033A7D05D}FrickenLaserBeams/Materials/Beam_Green_24.emat",
-		"{AC166E9680530C15}FrickenLaserBeams/Materials/Beam_Green_25.emat",
-		"{0708B554CC2A7E51}FrickenLaserBeams/Materials/Beam_Green_26.emat",
-		"{83B4C306F0BC2478}FrickenLaserBeams/Materials/Beam_Green_27.emat",
-		"{7C0B9EE63A1457FC}FrickenLaserBeams/Materials/Beam_Green_28.emat",
-		"{9AA7F05BF263AC24}FrickenLaserBeams/Materials/Beam_Green_29.emat",
-		"{CE51DBAD82D7EB35}FrickenLaserBeams/Materials/Beam_Green_30.emat",
-		"{17A88A772C4F29B2}FrickenLaserBeams/Materials/Beam_Green_31.emat",
-		"{1603FD18290F3B54}FrickenLaserBeams/Materials/Beam_Green_32.emat",
-		"{BF82FF2E9F56474C}FrickenLaserBeams/Materials/Beam_Green_33.emat",
-		"{346AC9059F7EC283}FrickenLaserBeams/Materials/Beam_Green_34.emat",
-		"{AFF1ED0BC0EE5A46}FrickenLaserBeams/Materials/Beam_Green_35.emat",
-		"{CEA3AD6E451BCA2D}FrickenLaserBeams/Materials/Beam_Green_36.emat",
-		"{D17D7CF52FAFACC8}FrickenLaserBeams/Materials/Beam_Green_37.emat",
-		"{C650F7C8DC3559AC}FrickenLaserBeams/Materials/Beam_Green_38.emat",
-		"{425A653D4AEC0F8B}FrickenLaserBeams/Materials/Beam_Green_39.emat",
-		"{00534E21BCA9CD33}FrickenLaserBeams/Materials/Beam_Green_40.emat",
-		"{58CC79BFE6FF5EEC}FrickenLaserBeams/Materials/Beam_Green_41.emat",
-		"{43F07F8EB2446518}FrickenLaserBeams/Materials/Beam_Green_42.emat",
-		"{B6E71EF73F1F8EB3}FrickenLaserBeams/Materials/Beam_Green_43.emat",
-		"{DB1DC217BB949647}FrickenLaserBeams/Materials/Beam_Green_44.emat",
-		"{27A71C50A3E0D34E}FrickenLaserBeams/Materials/Beam_Green_45.emat",
-		"{B01973353026A2F2}FrickenLaserBeams/Materials/Beam_Green_46.emat",
-		"{5071B5096E62689E}FrickenLaserBeams/Materials/Beam_Green_47.emat",
-		"{CA725000AEA020B5}FrickenLaserBeams/Materials/Beam_Green_48.emat",
-		"{7553000E85AFBF02}FrickenLaserBeams/Materials/Beam_Green_49.emat",
-		"{A4EADB78DFF648EF}FrickenLaserBeams/Materials/Beam_Green_50.emat",
-		"{51744D1FFF115360}FrickenLaserBeams/Materials/Beam_Green_51.emat",
-		"{71A462FFEDA07515}FrickenLaserBeams/Materials/Beam_Green_52.emat",
-		"{6044E3E705E38E77}FrickenLaserBeams/Materials/Beam_Green_53.emat",
-		"{D13C185313275317}FrickenLaserBeams/Materials/Beam_Green_54.emat",
-		"{B10BA1582CE537B3}FrickenLaserBeams/Materials/Beam_Green_55.emat",
-		"{5A0BABA1EF53ABE3}FrickenLaserBeams/Materials/Beam_Green_56.emat",
-		"{8E0E90E3B1D85BC7}FrickenLaserBeams/Materials/Beam_Green_57.emat",
-		"{C3027AD1C16D3CCB}FrickenLaserBeams/Materials/Beam_Green_58.emat",
-		"{A6AF635E23313F77}FrickenLaserBeams/Materials/Beam_Green_59.emat",
-		"{245F4E13EB3D9851}FrickenLaserBeams/Materials/Beam_Green_60.emat",
-		"{FFC5B5C45C986BA8}FrickenLaserBeams/Materials/Beam_Green_61.emat",
-		"{C951819026F9C796}FrickenLaserBeams/Materials/Beam_Green_62.emat",
-		"{9E88F7CA9F34AA2E}FrickenLaserBeams/Materials/Beam_Green_63.emat",
-		"{2708170BD4C5F40F}FrickenLaserBeams/Materials/Beam_Green_64.emat",
-		"{C0E4797578CA61EB}FrickenLaserBeams/Materials/Beam_Green_65.emat",
-		"{A8B01FB9746E8A64}FrickenLaserBeams/Materials/Beam_Green_66.emat",
-		"{D71D4733A43C2F98}FrickenLaserBeams/Materials/Beam_Green_67.emat",
-		"{9BA31BEE326D2960}FrickenLaserBeams/Materials/Beam_Green_68.emat"
-	};
+	static const int MESH_SIDES = 6;
 
 	protected static ref array<RHS_LightDevice> s_aDevices = {};
 	protected static ref TraceParam s_Trace = new TraceParam();
 	protected static ref map<string, ref Resource> s_mMeshes = new map<string, ref Resource>(); // must outlive SetObject, or the engine frees the mesh
 	protected static float s_fNextDebug;
 	protected static float s_fPixel = BEAM_PIXEL; // BEAM_PIXEL scaled down by the current zoom
+	protected static vector s_vCamPos;            // camera the beams are shaped for
+	protected static bool s_bNvOn;                // this client sees IR right now
+	protected static int s_iDayShift;             // current daylight dimming of visible beams, DAY_FADE_LEVELS = hidden
+	protected static float s_fNextDayCheck;
+	protected static bool s_bIdle;                // nothing showed last tick
+	protected static int s_iIdleTicks;
+
+	protected static ref array<ref IRB_Viewer> s_aViewers = {};
+	protected static IRB_Viewer s_ActiveViewer;   // the sensor in use, if any
+	protected static ref array<ref IRB_LaserSource> s_aSources = {};
+	protected static ref array<IEntity> s_aExtParts = {}; // pool, EXT_PARTS per outside laser
+	protected static ref array<vector> s_aExtSpot = {};   // smoothed spot per outside laser
+	protected static int s_iExtUsed = -1;  // outside lasers drawn so far this pass; -1 outside CollectLasers
+	protected static int s_iExtShown;      // outside lasers drawn last pass
+	protected static bool s_bExtDue;       // a tick asked for a pass
+	protected static float s_fExtTime;     // world time of the last pass
+	protected static float s_fExtDt;       // seconds since then
 
 	//------------------------------------------------------------------------------------------------
 	static void RegisterDevice(RHS_LightDevice device)
@@ -422,24 +337,81 @@ class IRB_LaserBeams
 			return;
 
 		s_aDevices.Insert(device);
-
-		// (Re)arm on the current game's callqueue: each Workbench Play makes a new one, statics survive
-		ScriptCallQueue cq = GetGame().GetCallqueue();
-		cq.Remove(Tick);
-		cq.CallLater(Tick, TICK_MS, true);
+		Arm();
 	}
 
 	//------------------------------------------------------------------------------------------------
-	//! KIND_IR_HIGH / KIND_VISIBLE for lasers (low power is decided per device), KIND_NONE otherwise
-	static int LaserKind(RHS_LightEntity light)
+	//! Compat mods: a sensor the local player can look through (see IRB_Viewer). Call on every game start.
+	static void RegisterViewer(IRB_Viewer viewer)
+	{
+		if (!viewer || System.IsConsoleApp())
+			return;
+
+		if (!s_aViewers.Contains(viewer))
+			s_aViewers.Insert(viewer);
+		Arm();
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Compat mods: lasers from another system (see IRB_LaserSource). Call on every game start.
+	static void RegisterSource(IRB_LaserSource source)
+	{
+		if (!source || System.IsConsoleApp())
+			return;
+
+		if (!s_aSources.Contains(source))
+			s_aSources.Insert(source);
+		Arm();
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! (Re)arm on the current game's callqueue. Statics survive a new game or world, but its
+	//! callqueue is new and its clock restarts, so timers left from the last one must be reset.
+	protected static void Arm()
+	{
+		ScriptCallQueue cq = GetGame().GetCallqueue();
+		cq.Remove(Tick);
+		cq.CallLater(Tick, TICK_MS, true);
+		cq.Remove(Frame);
+		if (!s_aSources.IsEmpty())
+			cq.CallLater(Frame, 0, true); // outside lasers follow moving emitters every frame
+
+		s_fNextDayCheck = 0;
+		s_fNextDebug = 0;
+		s_bIdle = false;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! From IRB_LaserSource.CollectLasers only: IR beam from the emitter to the spot, plus a sparkle on it
+	static void AddLaser(vector emitter, vector spot)
+	{
+		DrawExternal(emitter, spot, true);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! From IRB_LaserSource.CollectLasers only: sparkle on the spot, emitter unknown on this client
+	static void AddSpot(vector spot)
+	{
+		DrawExternal(spot, spot, false);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	static int DayShift()
+	{
+		return s_iDayShift;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! IR_HIGH / VISIBLE for lasers (low power is decided per device), NONE otherwise
+	static IRB_ELaserKind LaserKind(RHS_LightEntity light)
 	{
 		if (!light || light.GetConeAngle() >= LASER_MAX_CONE)
-			return KIND_NONE;
+			return IRB_ELaserKind.NONE;
 
 		if (light.IsIR())
-			return KIND_IR_HIGH;
+			return IRB_ELaserKind.IR_HIGH;
 
-		return KIND_VISIBLE;
+		return IRB_ELaserKind.VISIBLE;
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -453,11 +425,11 @@ class IRB_LaserBeams
 	}
 
 	//------------------------------------------------------------------------------------------------
-	static float Range(int kind)
+	protected static float Range(IRB_ELaserKind kind)
 	{
-		if (kind == KIND_IR_HIGH)
+		if (kind == IRB_ELaserKind.IR_HIGH)
 			return RANGE_IR_HIGH;
-		if (kind == KIND_IR_LOW)
+		if (kind == IRB_ELaserKind.IR_LOW)
 			return RANGE_IR_LOW;
 		return RANGE_VISIBLE;
 	}
@@ -479,21 +451,21 @@ class IRB_LaserBeams
 
 	//------------------------------------------------------------------------------------------------
 	//! Material for one mesh part: colour set by laser colour, brightness level by mode and part
-	protected static ResourceName PartMaterial(RHS_LightEntity light, int kind, int part)
+	protected static ResourceName PartMaterial(RHS_LightEntity light, IRB_ELaserKind kind, int part)
 	{
-		array<ResourceName> mats = MAT_IR; // NV is monochrome: IR only needs brightness
+		array<ResourceName> mats = IRB_Materials.IR; // NV is monochrome: IR only needs brightness
 		int level = LEVEL_IR_HIGH;
-		if (kind == KIND_IR_LOW)
+		if (kind == IRB_ELaserKind.IR_LOW)
 			level = LEVEL_IR_LOW;
 
-		if (kind == KIND_VISIBLE)
+		if (kind == IRB_ELaserKind.VISIBLE)
 		{
-			level = LEVEL_VISIBLE;
+			level = LEVEL_VISIBLE + s_iDayShift;
 			Color c = LightColor(light);
 			if (c && c.R() > c.G() && c.R() > c.B())
-				mats = MAT_RED;
+				mats = IRB_Materials.RED;
 			else if (!c || (c.G() >= c.R() && c.G() >= c.B()))
-				mats = MAT_GREEN;
+				mats = IRB_Materials.GREEN;
 			// ponytail: other colours (blue NcSTAR etc.) glow white
 		}
 
@@ -530,9 +502,28 @@ class IRB_LaserBeams
 	}
 
 	//------------------------------------------------------------------------------------------------
+	//! Point the beams are shaped for: the camera of the sensor in use if it has its own, else the
+	//! screen camera. Returns that sensor's FOV, or -1.
+	protected static float UpdateCamera(BaseWorld world)
+	{
+		vector cam[4];
+		world.GetCurrentCamera(cam);
+		s_vCamPos = cam[3];
+
+		vector sensorPos;
+		float sensorFov;
+		if (s_ActiveViewer && s_ActiveViewer.GetCamera(sensorPos, sensorFov))
+		{
+			s_vCamPos = sensorPos;
+			return sensorFov;
+		}
+		return -1;
+	}
+
+	//------------------------------------------------------------------------------------------------
 	//! < 1 while zoomed (binoculars, scopes, vehicle optics): current view FOV vs the player's normal
 	//! first-person FOV, so the beam keeps its on-screen width instead of being magnified. Never > 1.
-	protected static float ZoomScale(IEntity character)
+	protected static float ZoomScale(IEntity character, float sensorFov)
 	{
 		CameraManager cm = GetGame().GetCameraManager();
 		if (!cm || !cm.CurrentCamera())
@@ -540,8 +531,11 @@ class IRB_LaserBeams
 
 		float fov = cm.CurrentCamera().GetVerticalFOV();
 
+		// sensor from a compat mod (gunship TV, targeting pod) reports its own camera
+		if (sensorFov > 0)
+			fov = sensorFov;
 		// picture-in-picture scope: the zoomed image comes from the scope's own camera
-		if (character)
+		else if (character)
 		{
 			BaseWeaponManagerComponent wm = BaseWeaponManagerComponent.Cast(character.FindComponent(BaseWeaponManagerComponent));
 			if (wm)
@@ -560,8 +554,17 @@ class IRB_LaserBeams
 	}
 
 	//------------------------------------------------------------------------------------------------
+	//! Every TICK_MS: what this client can see, then every RHS laser's beam
 	protected static void Tick()
 	{
+		if (s_bIdle)
+		{
+			s_iIdleTicks++;
+			if (s_iIdleTicks < IDLE_TICKS)
+				return;
+		}
+		s_iIdleTicks = 0;
+
 		BaseWorld world = GetGame().GetWorld();
 		if (!world)
 			return;
@@ -570,12 +573,30 @@ class IRB_LaserBeams
 		if (!pc)
 			return;
 
-		pc.IRB_PollOtherNV();
-		bool nvOn = !pc.RHS_IsNVOff();
-		IEntity localChar = pc.GetControlledEntity();
-		vector cam[4];
-		world.GetCurrentCamera(cam);
-		s_fPixel = BEAM_PIXEL * ZoomScale(localChar);
+		// first sensor in use (compat mods) decides what this client sees, else the player's NODs
+		IRB_EView view = IRB_EView.NONE;
+		s_ActiveViewer = null;
+		foreach (IRB_Viewer viewer : s_aViewers)
+		{
+			view = viewer.GetView();
+			if (view == IRB_EView.NONE)
+				continue;
+
+			s_ActiveViewer = viewer;
+			break;
+		}
+
+		pc.IRB_PollNV(view);
+		s_bNvOn = !pc.RHS_IsNVOff(); // includes the sensor: SEES_IR on, NO_IR off
+		s_fPixel = BEAM_PIXEL * ZoomScale(pc.GetControlledEntity(), UpdateCamera(world));
+
+		if (world.GetWorldTime() >= s_fNextDayCheck)
+		{
+			s_fNextDayCheck = world.GetWorldTime() + 2000;
+			s_iDayShift = ComputeDayShift();
+		}
+		bool visibleOn = view != IRB_EView.NO_IR && s_iDayShift < DAY_FADE_LEVELS;
+
 		int beams = 0;
 		bool dbg = DEBUG && world.GetWorldTime() >= s_fNextDebug;
 		if (dbg)
@@ -584,17 +605,193 @@ class IRB_LaserBeams
 		for (int d = s_aDevices.Count() - 1; d >= 0; d--)
 		{
 			RHS_LightDevice device = s_aDevices[d];
-			if (!device)
+			if (!device || device.IRB_HasNoLasers())
 			{
 				s_aDevices.Remove(d);
 				continue;
 			}
 
-			beams += device.IRB_Update(world, nvOn, localChar, cam[3], dbg);
+			beams += device.IRB_Update(world, s_bNvOn, visibleOn, s_vCamPos, dbg);
 		}
 
+		s_bExtDue = true; // Frame draws the outside lasers
+		s_bIdle = beams == 0 && s_iExtShown == 0;
+
 		if (dbg)
-			Print("[IRB] tick: devices=" + s_aDevices.Count() + " beams=" + beams + " nvOn=" + nvOn + " zoom=" + (BEAM_PIXEL / s_fPixel));
+			Print("[IRB] tick: devices=" + s_aDevices.Count() + " beams=" + beams + " outside=" + s_iExtShown + " nvOn=" + s_bNvOn + " view=" + view + " dayShift=" + s_iDayShift + " zoom=" + (BEAM_PIXEL / s_fPixel));
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Outside lasers are in world space, so they are re-laid every frame while any is on (a gunship
+	//! moves metres per tick). While none is on, sources are only asked when a tick says so.
+	protected static void Frame()
+	{
+		if (!s_bExtDue && s_iExtShown == 0)
+			return;
+		s_bExtDue = false;
+
+		BaseWorld world = GetGame().GetWorld();
+		if (!world)
+			return;
+
+		s_fExtDt = Math.Clamp((world.GetWorldTime() - s_fExtTime) * 0.001, 0, 1);
+		s_fExtTime = world.GetWorldTime();
+		UpdateCamera(world);
+
+		// sources re-add every active laser each pass; pool parts left over are hidden
+		s_iExtUsed = 0;
+		if (s_bNvOn)
+		{
+			foreach (IRB_LaserSource source : s_aSources)
+			{
+				source.CollectLasers();
+			}
+		}
+		for (int e = s_iExtUsed * EXT_PARTS; e < s_aExtParts.Count(); e++)
+		{
+			if (s_aExtParts[e])
+				s_aExtParts[e].ClearFlags(EntityFlags.VISIBLE, true);
+		}
+		s_iExtShown = s_iExtUsed;
+		s_iExtUsed = -1;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Daylight dimming for visible beams: 0 at night ... DAY_FADE_LEVELS (hidden) from sunrise to sunset
+	protected static int ComputeDayShift()
+	{
+		ChimeraWorld world = ChimeraWorld.CastFrom(GetGame().GetWorld());
+		if (!world)
+			return 0;
+
+		TimeAndWeatherManagerEntity tm = world.GetTimeAndWeatherManager();
+		if (!tm)
+			return 0;
+
+		float rise;
+		float sunset;
+		if (!tm.GetSunriseHour(rise) || !tm.GetSunsetHour(sunset))
+			return 0; // ponytail: polar day/night maps show beams; real latitudes always have both
+
+		float t = tm.GetTimeOfTheDay();
+		if (t >= rise && t <= sunset)
+			return DAY_FADE_LEVELS;
+
+		float sinceSet = t - sunset;
+		if (sinceSet < 0)
+			sinceSet += 24;
+		float toRise = rise - t;
+		if (toRise < 0)
+			toRise += 24;
+
+		float dark = Math.Min(sinceSet, toRise); // hours from the nearest sunset/sunrise
+		float levels = Math.Round(DAY_FADE_LEVELS * Math.Clamp(1 - dark / DAY_FADE_HOURS, 0, 1));
+		int shift = levels;
+		return shift;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Lay out one outside laser from the pool: beam emitter -> spot (if known) and the spot sparkle
+	protected static void DrawExternal(vector emitter, vector spot, bool beam)
+	{
+		if (s_iExtUsed < 0)
+			return; // only valid during CollectLasers
+
+		int slot = s_iExtUsed;
+		int first = slot * EXT_PARTS;
+		for (int k = 0; k < EXT_PARTS; k++)
+		{
+			if (s_aExtParts.Count() <= first + k)
+				s_aExtParts.Insert(null);
+			if (!s_aExtParts[first + k])
+				s_aExtParts[first + k] = SpawnExtPart(k);
+			if (!s_aExtParts[first + k])
+				return;
+		}
+		if (s_aExtSpot.Count() <= slot)
+			s_aExtSpot.Insert(spot);
+		s_iExtUsed++;
+
+		// glide to the reported spot instead of stepping; a new laser in this slot or a big jump snaps
+		vector glide = s_aExtSpot[slot];
+		if (slot >= s_iExtShown || vector.DistanceSq(glide, spot) > SPOT_SNAP * SPOT_SNAP)
+			glide = spot;
+		else
+			glide = glide + (spot - glide) * Math.Min(1, s_fExtDt / SPOT_SMOOTH_S);
+		s_aExtSpot[slot] = glide;
+		spot = glide;
+
+		// sparkle: a small disc facing the camera, lifted toward it so the ground doesn't swallow it
+		vector toCam = s_vCamPos - spot;
+		float camDist = Math.Max(0.1, toCam.Length());
+		toCam = toCam / camDist;
+		vector sRight;
+		vector sUp;
+		Axes(toCam, sRight, sUp);
+		float size = Math.Max(SPARKLE_MIN, camDist * s_fPixel * SPARKLE_PIXELS);
+		float lift = 0.3 + camDist * 0.002;
+		PlaceCone(s_aExtParts[first + EXT_SPARKLE], spot + toCam * (lift + size), toCam * -1, sRight, sUp, size, 1);
+
+		vector dir = spot - emitter;
+		float len = dir.Length();
+		if (!beam || len < 1)
+		{
+			for (int h = first; h < first + EXT_SPARKLE; h++)
+			{
+				s_aExtParts[h].ClearFlags(EntityFlags.VISIBLE, true);
+			}
+			return;
+		}
+
+		dir = dir / len;
+		vector right;
+		vector up;
+		Axes(dir, right, up);
+		float camAlong = vector.Dot(s_vCamPos - emitter, dir);
+		float t0 = Math.Clamp(camAlong, 0, len);
+		vector apex = emitter + dir * t0;
+		PlaceCyl(s_aExtParts[first + PART_CORE], emitter, dir, right, up, 0, len, Width(s_vCamPos, emitter, dir, camAlong, 0, len));
+		PlaceCone(s_aExtParts[first + PART_CONE_FWD], apex, dir, right, up, len - t0, s_fPixel);
+		PlaceCone(s_aExtParts[first + PART_CONE_BACK], apex, dir * -1, right, up, t0, s_fPixel);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Outside-laser part: IR beam (core dimmer, like RHS lasers) or the brighter spot sparkle. World space.
+	protected static IEntity SpawnExtPart(int part)
+	{
+		int level = LEVEL_IR_HIGH;
+		if (part == PART_CORE)
+			level += CORE_DIMMER;
+		else if (part == EXT_SPARKLE)
+			level -= SPARKLE_BRIGHTER;
+
+		Resource res = GetMesh(part != PART_CORE, IRB_Materials.IR[Math.ClampInt(level, 0, IRB_Materials.IR.Count() - 1)]);
+		if (!res)
+			return null;
+
+		IEntity ent = GetGame().SpawnEntity(GenericEntity, GetGame().GetWorld());
+		if (!ent)
+			return null;
+
+		ent.SetObject(res.GetResource().ToMeshObject(), "");
+		return ent;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Two unit axes perpendicular to 'axis'
+	protected static void Axes(vector axis, out vector right, out vector up)
+	{
+		vector refAxis = "0 1 0";
+		if (Math.AbsFloat(axis[1]) > 0.99)
+			refAxis = "1 0 0";
+		right = Cross(refAxis, axis).Normalized();
+		up = Cross(axis, right);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected static vector Cross(vector a, vector b)
+	{
+		return Vector(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]);
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -667,7 +864,7 @@ class IRB_LaserBeams
 	//------------------------------------------------------------------------------------------------
 	//! Beam parts are parented to the device item (PEQ etc.), not the light: RHS light entities are
 	//! not real hierarchy parents (a child of one ended up kilometres away).
-	static IEntity SpawnPart(IEntity parent, RHS_LightEntity light, int kind, int part)
+	static IEntity SpawnPart(IEntity parent, RHS_LightEntity light, IRB_ELaserKind kind, int part)
 	{
 		ResourceName mat = PartMaterial(light, kind, part);
 		bool cone = part == PART_CONE_FWD || part == PART_CONE_BACK || part == PART_COUNT - 1;
@@ -693,7 +890,7 @@ class IRB_LaserBeams
 
 	//------------------------------------------------------------------------------------------------
 	//! Raycast from the laser, then lay out all parts up to the hit point
-	static void Stretch(BaseWorld world, IEntity parent, RHS_LightEntity light, int kind, array<IEntity> parts, int first, vector camPos, bool own)
+	static void Stretch(BaseWorld world, IEntity parent, RHS_LightEntity light, IRB_ELaserKind kind, array<IEntity> parts, int first, vector camPos)
 	{
 		vector mat[4];
 		light.GetWorldTransform(mat);
@@ -803,24 +1000,31 @@ class IRB_LaserBeams
 modded class SCR_PlayerController
 {
 	protected bool m_bIRB_OtherNV;
+	protected IRB_EView m_eIRB_View; // the sensor in use, from compat mods
 
-	//! Non-RHS night vision also counts, so RHS IR dots and beams show through NV-System etc.
+	//! Non-RHS night vision and sensors (compat mods) also count, so RHS IR dots, beams and other
+	//! mods' IR lights show through NV-System, a gunship TV etc. Thermal sensors hide them.
 	override bool RHS_IsNVOff()
 	{
+		if (m_eIRB_View == IRB_EView.NO_IR)
+			return true;
+		if (m_eIRB_View == IRB_EView.SEES_IR)
+			return false;
 		if (!super.RHS_IsNVOff())
 			return false;
 
 		return !m_bIRB_OtherNV;
 	}
 
-	//! RHS only re-checks IR lights on its own NVG toggles; tell it when other night vision flips
-	void IRB_PollOtherNV()
+	//! RHS only re-checks IR lights on its own NVG toggles; tell it when other night vision or the sensor view flips
+	void IRB_PollNV(IRB_EView view)
 	{
 		bool on = IRB_LaserBeams.OtherNVOn(GetLocalControlledEntity());
-		if (on == m_bIRB_OtherNV)
+		if (on == m_bIRB_OtherNV && view == m_eIRB_View)
 			return;
 
 		m_bIRB_OtherNV = on;
+		m_eIRB_View = view;
 		RHS_SwitchNearbyIRLights();
 	}
 }
