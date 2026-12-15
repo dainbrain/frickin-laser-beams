@@ -25,17 +25,21 @@
 // Hooks for compat mods (no dependency the other way):
 //   - IRB_Viewer: "the local player is looking through a sensor" - TV/CCD/NV sees IR beams,
 //     thermal sees no beams at all (near-IR lasers don't show on thermal), even with NODs on.
+//     A sensor shown on a screen in the world (targeting-pod MFD, tablet) can show IR beams on
+//     that screen only: the beams are then masked to its camera.
 //   - IRB_LaserSource: lasers from other systems (designators, targeting pods) drawn as a beam
 //     from the emitter plus a sparkle on the spot, IR only.
-// Beams are world objects, so what shows is decided per client, not per camera.
+// What shows is decided per client; IR beams can also be limited to chosen cameras (screens).
+// RHS's own IR lights and dots stay per client.
 //
 // Client-side visual only. Must still be on the server mod list so clients load it.
 
 enum IRB_EView
 {
 	NONE,    // no sensor in use: the player's own NODs decide
-	SEES_IR, // TV / CCD / NV sensor: IR beams show
-	NO_IR    // thermal etc.: no beams at all
+	SEES_IR, // TV / CCD / NV sensor filling the view: IR beams show
+	NO_IR,   // thermal etc.: no beams at all
+	SCREEN_IR // TV / CCD / NV sensor on a screen in the world: IR beams show on that camera only
 }
 
 enum IRB_ELaserKind
@@ -61,12 +65,18 @@ class IRB_Viewer
 	{
 		return false;
 	}
+
+	//! SCREEN_IR only: world camera index (0-31) that renders the sensor's picture
+	int GetCameraIndex()
+	{
+		return -1;
+	}
 }
 
 //! Compat mods: subclass and register once on the client (IRB_LaserBeams.RegisterSource).
 class IRB_LaserSource
 {
-	//! Called while the local player can see IR: every frame while any laser is on, a few times a
+	//! Called while IR can be seen here (NODs, or a sensor view or screen): every frame while any laser is on, a few times a
 	//! second otherwise. For each active laser call IRB_LaserBeams.AddLaser(emitter, spot), or
 	//! AddSpot(spot) when the emitter isn't known here. Keep the order stable from call to call.
 	void CollectLasers()
@@ -81,6 +91,7 @@ modded class RHS_LightDevice
 	protected ref array<bool> m_aIRB_Shown;
 	protected ref array<IEntity> m_aIRB_Beam; // IRB_LaserBeams.PART_COUNT per light
 	protected int m_iIRB_DayShift;            // daylight dimming the visible beams were built with
+	protected int m_iIRB_Mask = -1;           // cameras the IR beams are set to render in (-1 = all)
 	protected bool m_bIRB_NoLasers;           // classified and none of the lights is a laser
 
 	override void EOnInit(IEntity owner)
@@ -117,6 +128,16 @@ modded class RHS_LightDevice
 			m_aIRB_Beam[p] = null;
 		}
 		m_aIRB_Shown[idx] = false;
+	}
+
+	protected void IRB_SetLaserMask(int idx, int mask)
+	{
+		int first = idx * IRB_LaserBeams.PART_COUNT;
+		for (int p = first; p < first + IRB_LaserBeams.PART_COUNT; p++)
+		{
+			if (m_aIRB_Beam[p])
+				m_aIRB_Beam[p].SetCameraMask(mask);
+		}
 	}
 
 	protected void IRB_HideLaser(int idx)
@@ -174,14 +195,25 @@ modded class RHS_LightDevice
 		}
 	}
 
-	//! Update beams of this device. Returns beams shown.
-	int IRB_Update(BaseWorld world, bool nvOn, bool visibleOn, vector camPos, bool dbg)
+	//! Update beams of this device. irMask: cameras that see IR (-1 all, 0 none). Returns beams shown.
+	int IRB_Update(BaseWorld world, int irMask, bool visibleOn, vector camPos, bool dbg)
 	{
 		if (!m_aIRB_Kind)
 		{
 			IRB_InitKinds();
 			if (!m_aIRB_Kind)
 				return 0;
+		}
+
+		// IR beams follow the cameras that see IR; visible beams always render everywhere
+		if (irMask != m_iIRB_Mask)
+		{
+			for (int m = 0; m < m_aIRB_Kind.Count(); m++)
+			{
+				if (m_aIRB_Kind[m] == IRB_ELaserKind.IR_LOW || m_aIRB_Kind[m] == IRB_ELaserKind.IR_HIGH)
+					IRB_SetLaserMask(m, irMask);
+			}
+			m_iIRB_Mask = irMask;
 		}
 
 		// daylight dimming changed: visible beams are rebuilt with the new brightness
@@ -204,11 +236,11 @@ modded class RHS_LightDevice
 			bool active = IRB_IsLightActive(idx);
 
 			if (dbg && m_bIsTurnedOn && light)
-				Print("[IRB] " + light.GetPrefabData().GetPrefabName() + " kind=" + kind + " active=" + active + " rhsEnabled=" + light.IsEnabled() + " nvOn=" + nvOn + " visibleOn=" + visibleOn + " beam=" + (m_aIRB_Beam[first] != null));
+				Print("[IRB] " + light.GetPrefabData().GetPrefabName() + " kind=" + kind + " active=" + active + " rhsEnabled=" + light.IsEnabled() + " irMask=" + irMask + " visibleOn=" + visibleOn + " beam=" + (m_aIRB_Beam[first] != null));
 
 			bool seen = visibleOn;
 			if (kind != IRB_ELaserKind.VISIBLE)
-				seen = nvOn;
+				seen = irMask != 0;
 
 			if (!light || !seen || !active)
 			{
@@ -230,6 +262,8 @@ modded class RHS_LightDevice
 					IRB_DeleteLaser(idx); // no half-built beams
 					continue;
 				}
+				if (kind != IRB_ELaserKind.VISIBLE && m_iIRB_Mask != -1)
+					IRB_SetLaserMask(idx, m_iIRB_Mask);
 			}
 
 			IRB_LaserBeams.Stretch(world, GetOwner(), light, kind, m_aIRB_Beam, first, camPos);
@@ -277,6 +311,7 @@ class IRB_LaserBeams
 	static const int   TICK_MS    = 50;     // beam length re-measured this often (position follows the gun every frame regardless)
 	static const int   IDLE_TICKS = 5;      // while no beam is showing anywhere, only check every this many ticks
 	static const bool  DEBUG      = false;  // log status every 2 s
+	static const bool  PER_CAMERA = true;   // false: ignore sensors that show IR on their own screen only (SCREEN_IR)
 
 	// visible (red/green) beams vs daylight: hidden from sunrise to sunset, fading in over this long after
 	// sunset (and out before sunrise), DAY_FADE_LEVELS levels dimmer at the sunset end
@@ -310,19 +345,21 @@ class IRB_LaserBeams
 	protected static float s_fNextDebug;
 	protected static float s_fPixel = BEAM_PIXEL; // BEAM_PIXEL scaled down by the current zoom
 	protected static vector s_vCamPos;            // camera the beams are shaped for
-	protected static bool s_bNvOn;                // this client sees IR right now
+	protected static int s_iIRMask;               // cameras that see IR right now: -1 all (NODs etc.), 0 none, else screens
 	protected static int s_iDayShift;             // current daylight dimming of visible beams, DAY_FADE_LEVELS = hidden
 	protected static float s_fNextDayCheck;
 	protected static bool s_bIdle;                // nothing showed last tick
 	protected static int s_iIdleTicks;
 
 	protected static ref array<ref IRB_Viewer> s_aViewers = {};
-	protected static IRB_Viewer s_ActiveViewer;   // the sensor in use, if any
+	protected static IRB_Viewer s_ActiveViewer;   // the sensor filling the view, if any
+	protected static IRB_Viewer s_ScreenViewer;   // first sensor showing IR on a screen only, if any
 	protected static ref array<ref IRB_LaserSource> s_aSources = {};
 	protected static ref array<IEntity> s_aExtParts = {}; // pool, EXT_PARTS per outside laser
 	protected static ref array<vector> s_aExtSpot = {};   // smoothed spot per outside laser
 	protected static int s_iExtUsed = -1;  // outside lasers drawn so far this pass; -1 outside CollectLasers
 	protected static int s_iExtShown;      // outside lasers drawn last pass
+	protected static int s_iExtMask = -1;  // cameras the pool parts are set to render in
 	protected static bool s_bExtDue;       // a tick asked for a pass
 	protected static float s_fExtTime;     // world time of the last pass
 	protected static float s_fExtDt;       // seconds since then
@@ -503,16 +540,26 @@ class IRB_LaserBeams
 
 	//------------------------------------------------------------------------------------------------
 	//! Point the beams are shaped for: the camera of the sensor in use if it has its own, else the
-	//! screen camera. Returns that sensor's FOV, or -1.
+	//! screen camera. While IR shows on a sensor screen only, that sensor's camera.
+	//! Returns the sensor's FOV, or -1.
 	protected static float UpdateCamera(BaseWorld world)
 	{
 		vector cam[4];
 		world.GetCurrentCamera(cam);
 		s_vCamPos = cam[3];
 
+		// ponytail: one shape for all beams, so visible beams seen by eye are then shaped for the sensor too
+		IRB_Viewer viewer = s_ActiveViewer;
+		if (s_ScreenViewer && s_iIRMask != -1)
+		{
+			viewer = s_ScreenViewer;
+			world.GetCamera(s_ScreenViewer.GetCameraIndex(), cam);
+			s_vCamPos = cam[3];
+		}
+
 		vector sensorPos;
 		float sensorFov;
-		if (s_ActiveViewer && s_ActiveViewer.GetCamera(sensorPos, sensorFov))
+		if (viewer && viewer.GetCamera(sensorPos, sensorFov))
 		{
 			s_vCamPos = sensorPos;
 			return sensorFov;
@@ -573,21 +620,36 @@ class IRB_LaserBeams
 		if (!pc)
 			return;
 
-		// first sensor in use (compat mods) decides what this client sees, else the player's NODs
+		// first sensor filling the view (compat mods) decides what this client sees, else the player's
+		// NODs; sensors on a screen add their camera
 		IRB_EView view = IRB_EView.NONE;
+		int screens = 0;
 		s_ActiveViewer = null;
+		s_ScreenViewer = null;
 		foreach (IRB_Viewer viewer : s_aViewers)
 		{
-			view = viewer.GetView();
-			if (view == IRB_EView.NONE)
-				continue;
+			IRB_EView v = viewer.GetView();
+			if (v == IRB_EView.SCREEN_IR)
+			{
+				int camIdx = viewer.GetCameraIndex();
+				if (!PER_CAMERA || camIdx < 0 || camIdx > 31)
+					continue;
 
-			s_ActiveViewer = viewer;
-			break;
+				screens = screens | (1 << camIdx);
+				if (!s_ScreenViewer)
+					s_ScreenViewer = viewer;
+			}
+			else if (v != IRB_EView.NONE && !s_ActiveViewer)
+			{
+				view = v;
+				s_ActiveViewer = viewer;
+			}
 		}
 
 		pc.IRB_PollNV(view);
-		s_bNvOn = !pc.RHS_IsNVOff(); // includes the sensor: SEES_IR on, NO_IR off
+		s_iIRMask = screens;
+		if (!pc.RHS_IsNVOff()) // includes the sensor: SEES_IR on, NO_IR off
+			s_iIRMask = -1;
 		s_fPixel = BEAM_PIXEL * ZoomScale(pc.GetControlledEntity(), UpdateCamera(world));
 
 		if (world.GetWorldTime() >= s_fNextDayCheck)
@@ -611,14 +673,14 @@ class IRB_LaserBeams
 				continue;
 			}
 
-			beams += device.IRB_Update(world, s_bNvOn, visibleOn, s_vCamPos, dbg);
+			beams += device.IRB_Update(world, s_iIRMask, visibleOn, s_vCamPos, dbg);
 		}
 
 		s_bExtDue = true; // Frame draws the outside lasers
 		s_bIdle = beams == 0 && s_iExtShown == 0;
 
 		if (dbg)
-			Print("[IRB] tick: devices=" + s_aDevices.Count() + " beams=" + beams + " outside=" + s_iExtShown + " nvOn=" + s_bNvOn + " view=" + view + " dayShift=" + s_iDayShift + " zoom=" + (BEAM_PIXEL / s_fPixel));
+			Print("[IRB] tick: devices=" + s_aDevices.Count() + " beams=" + beams + " outside=" + s_iExtShown + " irMask=" + s_iIRMask + " view=" + view + " dayShift=" + s_iDayShift + " zoom=" + (BEAM_PIXEL / s_fPixel));
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -638,9 +700,20 @@ class IRB_LaserBeams
 		s_fExtTime = world.GetWorldTime();
 		UpdateCamera(world);
 
+		// pool parts render only in the cameras that see IR
+		if (s_iIRMask != 0 && s_iIRMask != s_iExtMask)
+		{
+			foreach (IEntity part : s_aExtParts)
+			{
+				if (part)
+					part.SetCameraMask(s_iIRMask);
+			}
+			s_iExtMask = s_iIRMask;
+		}
+
 		// sources re-add every active laser each pass; pool parts left over are hidden
 		s_iExtUsed = 0;
-		if (s_bNvOn)
+		if (s_iIRMask != 0)
 		{
 			foreach (IRB_LaserSource source : s_aSources)
 			{
@@ -774,6 +847,8 @@ class IRB_LaserBeams
 			return null;
 
 		ent.SetObject(res.GetResource().ToMeshObject(), "");
+		if (s_iExtMask != -1)
+			ent.SetCameraMask(s_iExtMask);
 		return ent;
 	}
 

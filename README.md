@@ -8,7 +8,7 @@ Arma Reforger mod that gives every laser built on the **RHS: Status Quo** light 
 - **Realistic range**: the beam fades out smoothly over the second half of its rated range. IR high power 2 km and low power 600 m (AN/PEQ-15 specs), visible lasers 1 km.
 - Works with any mod's lasers that use `RHS_LightDevice` (RHS PEQs, NGAL, LTSU, PERST, Bundeswehr LLM01, WCS NcSTAR, ...). Lasers are detected by their narrow cone, not by name.
 - Also lets RHS IR dots show through NV-System goggles.
-- **Sensors** (with the compat mods below): a TV / night-vision sensor view shows IR beams without NODs; a thermal view shows none, since near-IR lasers don't show on thermal.
+- **Sensors** (with the compat mods below): a TV / night-vision sensor view shows IR beams without NODs; a thermal view shows none, since near-IR lasers don't show on thermal. A sensor shown on a screen in the world (targeting-pod MFD, tablet) shows IR beams on that screen only.
 
 ## Requirements
 
@@ -23,6 +23,8 @@ Separate small mods, so this one keeps RHS as its only requirement. Each needs t
 | Frickin Laser Beams - SOFLAM compat | A beam and target sparkle for every SOFLAM designation (SOFLAM Integration Core). NV mode of GTG devices sees IR beams, thermal doesn't. |
 | Frickin Laser Beams - AC-130 compat | The AC-130U Spooky laser leaves from its real aperture. Console TV mode sees IR beams, WHOT/BHOT don't. Needs the SOFLAM compat. |
 | Frickin Laser Beams - GRS NVGs compat | GRS goggles count as night vision. |
+| Frickin Laser Beams - RVX compat | A beam and target sparkle for every RVX laser spot (A-10, AAWS pods, RVX handheld designators). A targeting pod in TV mode shows IR beams on its MFD picture only. |
+| Frickin Laser Beams - WCS compat | A beam and target sparkle for WCS handheld laser designators. WCS sensor views and sights: night-vision modes see IR beams, thermal doesn't. WCS thermal goggles don't. |
 
 ## Multiplayer
 
@@ -39,6 +41,7 @@ Constants at the top of `IRB_LaserBeams` in `Scripts/Game/IRB_LaserBeams.c`:
 - `LEVEL_IR_HIGH`, `LEVEL_IR_LOW`, `LEVEL_VISIBLE`: brightness (+4 = half as bright)
 - `RANGE_IR_HIGH`, `RANGE_IR_LOW`, `RANGE_VISIBLE`, `FADE_START`: rated range and where the fade begins
 - `BEAM_PIXEL`: on-screen thickness
+- `PER_CAMERA`: set to `false` to ignore sensors that show IR on their own screen only
 - `DAY_FADE_HOURS`, `DAY_FADE_LEVELS`: how long and how far visible beams fade around sunset and sunrise
 - `SPARKLE_BRIGHTER`, `SPARKLE_PIXELS`: the target sparkle of compat-mod lasers
 
@@ -48,7 +51,7 @@ Materials live in `FrickenLaserBeams/Materials/` (additive glow, one file per br
 
 Depend on this mod and the mod you bridge, then register once per game start on the client (for example from a modded `ArmaReforgerScripted.OnGameStart`):
 
-- `IRB_Viewer`: override `GetView()` to say what the local player is looking through: `IRB_EView.SEES_IR` (TV, CCD, night vision), `IRB_EView.NO_IR` (thermal) or `IRB_EView.NONE` (not in use). Optionally override `GetCamera()` when the picture comes from a separate sensor camera. Register with `IRB_LaserBeams.RegisterViewer()`.
+- `IRB_Viewer`: override `GetView()` to say what the local player is looking through: `IRB_EView.SEES_IR` (TV, CCD or night vision filling the view), `IRB_EView.NO_IR` (thermal), `IRB_EView.SCREEN_IR` (TV, CCD or night vision on a screen in the world; also override `GetCameraIndex()` to return the world camera index that renders it) or `IRB_EView.NONE` (not in use). Optionally override `GetCamera()` when the picture comes from a separate sensor camera. Register with `IRB_LaserBeams.RegisterViewer()`.
 - `IRB_LaserSource`: override `CollectLasers()` and call `IRB_LaserBeams.AddLaser(emitter, spot)` for each active laser, or `AddSpot(spot)` when only the spot is known. Register with `IRB_LaserBeams.RegisterSource()`.
 - Night-vision goggles from another mod: mod `IRB_LaserBeams.OtherNVOn()` to return true while they are on.
 
