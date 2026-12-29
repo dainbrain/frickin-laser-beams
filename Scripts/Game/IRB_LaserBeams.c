@@ -28,6 +28,7 @@
 //   - IRB_LaserSource: lasers from other systems (designators, targeting pods) drawn as a beam
 //     from the emitter plus a sparkle on the spot, IR only. High-power ones (gunships) can spread:
 //     a glow at the aircraft, a beam that widens and dims on the way down. Light on the ground is up to the source.
+//   - IRB_MountedLaser: weapon lasers of other systems, drawn exactly like an RHS laser.
 // What shows is decided per client; IR beams can also be limited to chosen cameras (screens).
 // RHS's own IR lights and dots stay per client.
 //
@@ -79,6 +80,50 @@ class IRB_LaserSource
 	//! second otherwise. For each active laser call IRB_LaserBeams.AddLaser(emitter, spot), or
 	//! AddSpot(spot) when the emitter isn't known here. Keep the order stable from call to call.
 	void CollectLasers()
+	{
+	}
+}
+
+//! Compat mods: a laser of another system fixed on a weapon, drawn like an RHS laser: beam and glow ride on the device.
+//! Subclass, make one per laser and register it on the client (IRB_LaserBeams.RegisterMounted). It is dropped
+//! once GetDevice() is gone.
+class IRB_MountedLaser
+{
+	ref array<IEntity> m_aParts = {};        // IRB_Strip.PARTS: strip and glow
+	ref array<ref Resource> m_aMesh = {};    // their meshes; must outlive the entities
+	ref array<float> m_aBuilt = {};          // IRB_Strip.BUILT_SIZE
+	int m_iMask = -1;                        // cameras the parts are set to render in
+
+	void IRB_MountedLaser()
+	{
+		m_aParts.Resize(IRB_Strip.PARTS);
+		m_aMesh.Resize(IRB_Strip.PARTS);
+		for (int b = 0; b < IRB_Strip.BUILT_SIZE; b++)
+		{
+			m_aBuilt.Insert(-1);
+		}
+	}
+
+	//! The entity the beam rides on; null once it is deleted
+	IEntity GetDevice()
+	{
+		return null;
+	}
+
+	//! NONE while it is off
+	IRB_ELaserKind GetKind()
+	{
+		return IRB_ELaserKind.NONE;
+	}
+
+	//! Of a visible laser: 1 = red, 2 = green
+	int GetColour()
+	{
+		return 2;
+	}
+
+	//! Where it shines from and which way, in world space
+	void GetBeam(out vector from, out vector dir)
 	{
 	}
 }
@@ -343,6 +388,10 @@ class IRB_LaserBeams
 	static const float DAY_FADE_HOURS  = 0.75;
 	static const int   DAY_FADE_LEVELS = 12;
 
+	// beams vs the air: faint on a clear night, brighter with more to scatter off (fog, rain, snow; snow mods drive rain)
+	static const float AIR_FOG  = 3;   // fog 0..1: up to 1 + AIR_FOG times as bright
+	static const float AIR_RAIN = 1;   // rain/snow 0..1, likewise
+
 	// lasers from other systems (compat mods: designators, targeting pods)
 	static const int   SPARKLE_LEVEL   = 23;   // middle of the spot sparkle
 	static const float SPARKLE_PIXELS  = 30;   // smallest spot sparkle on screen, out to where its haze ends, in beam widths
@@ -352,8 +401,12 @@ class IRB_LaserBeams
 	static const float SPOT_SNAP        = 30;   // m, a jump this big is a new target: no glide
 
 	// high-power aircraft lasers (AddLaser with a scale): an AN/PEQ-15 scaled up, same widening and dimming
-	static const int   BIG_POWER        = 19;   // levels brighter than a PEQ-15 (25 mW): +4 = twice as powerful, 19 = 700 mW like a WESCAM MX-15 illuminator
-	static const int   BIG_DIMMER       = 6;    // levels taken off its beam again, so you can still see through it
+	// outside lasers (see AddLaser): levels brighter than a PEQ-15 on high power (25 mW), +4 = twice as powerful
+	static const float POWER_GUNSHIP    = 19;   // AC-130: 700 mW like a WESCAM MX-15 illuminator
+	static const float POWER_JET        = 12;   // A-10 targeting pod
+	static const float POWER_HELI       = 9;    // AH-64, AH-6/MH-6 sights
+	static const float POWER_DESIGNATOR = 6;    // SOFLAM and other tripod or handheld designators
+	static const float POWER_BEAM       = 0.7;  // share of that which shows in the beam: the rest is held back, so you can still see through it
 	static const float SPREAD_NEAR      = 30;   // m, closer to the emitter than this (crew, sensors) it is drawn as a normal laser without glow: no glare down the beam
 	// ----------------------------------------
 
@@ -370,6 +423,8 @@ class IRB_LaserBeams
 	protected static int s_iIRMask;               // cameras that see IR right now: -1 all (NODs etc.), 0 none, else screens
 	protected static int s_iDayShift;             // current daylight dimming of visible beams, DAY_FADE_LEVELS = hidden
 	protected static float s_fNextDayCheck;
+	protected static float s_fAir;                // levels the beams are drawn brighter (negative) for fog and rain
+	protected static float s_fNVDimmer;           // levels dimmer for the night vision in use (NVDimmer)
 	protected static bool s_bIdle;                // nothing showed last tick
 	protected static int s_iIdleTicks;
 
@@ -377,6 +432,7 @@ class IRB_LaserBeams
 	protected static IRB_Viewer s_ActiveViewer;   // the sensor filling the view, if any
 	protected static IRB_Viewer s_ScreenViewer;   // first sensor showing IR on a screen only, if any
 	protected static ref array<ref IRB_LaserSource> s_aSources = {};
+	protected static ref array<ref IRB_MountedLaser> s_aMounted = {};
 	protected static ref array<IEntity> s_aExtParts = {}; // pool, EXT_PARTS per outside laser
 	protected static ref array<vector> s_aExtSpot = {};   // smoothed spot per outside laser
 	protected static ref array<ref Resource> s_aExtMesh = {}; // meshes of s_aExtParts; must outlive SetObject, or the engine frees them
@@ -426,6 +482,17 @@ class IRB_LaserBeams
 	}
 
 	//------------------------------------------------------------------------------------------------
+	//! Compat mods: a laser of another system fixed on a weapon (see IRB_MountedLaser)
+	static void RegisterMounted(IRB_MountedLaser laser)
+	{
+		if (!laser || System.IsConsoleApp())
+			return;
+
+		s_aMounted.Insert(laser);
+		Arm();
+	}
+
+	//------------------------------------------------------------------------------------------------
 	//! (Re)arm on the current game's callqueue. Statics survive a new game or world, but its
 	//! callqueue is new and its clock restarts, so timers left from the last one must be reset.
 	protected static void Arm()
@@ -444,17 +511,20 @@ class IRB_LaserBeams
 
 	//------------------------------------------------------------------------------------------------
 	//! From IRB_LaserSource.CollectLasers only: IR beam from the emitter to the spot, plus a sparkle on it.
-	//! scale: for high-power aircraft lasers, how many times wider than a PEQ-15 it spreads; 1 = normal beam
-	static void AddLaser(vector emitter, vector spot, float scale = 1)
+	//! scale: for high-power aircraft lasers, how many times wider than a PEQ-15 it spreads; 1 = normal beam.
+	//! power: one of POWER_*: brighter at the laser, and it carries further before it fades
+	static void AddLaser(vector emitter, vector spot, float scale = 1, float power = 0)
 	{
-		DrawExternal(emitter, spot, true, scale);
+		if (scale > 1 && power == 0)
+			power = POWER_GUNSHIP; // compat mods from before 'power'
+		DrawExternal(emitter, spot, true, scale, power);
 	}
 
 	//------------------------------------------------------------------------------------------------
 	//! From IRB_LaserSource.CollectLasers only: sparkle on the spot, emitter unknown on this client
 	static void AddSpot(vector spot)
 	{
-		DrawExternal(spot, spot, false, 1);
+		DrawExternal(spot, spot, false, 1, 0);
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -668,11 +738,14 @@ class IRB_LaserBeams
 		if (!pc.RHS_IsNVOff()) // includes the sensor: SEES_IR on, NO_IR off
 			s_iIRMask = -1;
 		s_fPixel = BEAM_PIXEL * ZoomScale(pc.GetControlledEntity(), UpdateCamera(world));
+		s_fNVDimmer = NVDimmer();
 
+		IRB_Strip.s_fTime = Math.Floor(world.GetWorldTime() * 0.001 * IRB_Strip.HAZE_FPS) / IRB_Strip.HAZE_FPS;
 		if (world.GetWorldTime() >= s_fNextDayCheck)
 		{
 			s_fNextDayCheck = world.GetWorldTime() + 2000;
 			s_iDayShift = ComputeDayShift();
+			ComputeAir();
 		}
 		bool visibleOn = view != IRB_EView.NO_IR && s_iDayShift < DAY_FADE_LEVELS;
 
@@ -691,6 +764,19 @@ class IRB_LaserBeams
 			}
 
 			beams += device.IRB_Update(world, s_iIRMask, visibleOn, dbg);
+		}
+
+		for (int m = s_aMounted.Count() - 1; m >= 0; m--)
+		{
+			IRB_MountedLaser laser = s_aMounted[m];
+			IEntity device = laser.GetDevice();
+			if (!device)
+			{
+				s_aMounted.Remove(m); // its parts went with the device
+				continue;
+			}
+
+			beams += UpdateMounted(world, laser, device, visibleOn);
 		}
 
 		s_bExtDue = true; // Frame draws the outside lasers
@@ -746,6 +832,27 @@ class IRB_LaserBeams
 	}
 
 	//------------------------------------------------------------------------------------------------
+	//! Compat mods: levels to draw beams dimmer through the night vision in use, for an NV look that clips them to white.
+	//! Asked every tick
+	static float NVDimmer()
+	{
+		return 0;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Fog and rain/snow: beams brighter (s_fAir) and the haze in them livelier
+	protected static void ComputeAir()
+	{
+		ChimeraWorld world = ChimeraWorld.CastFrom(GetGame().GetWorld());
+		if (!world || !world.GetTimeAndWeatherManager())
+			return;
+
+		TimeAndWeatherManagerEntity tm = world.GetTimeAndWeatherManager();
+		float rain = Math.Clamp(tm.GetRainIntensity(), 0, 1);
+		s_fAir = -4 * Math.Log2(1 + AIR_FOG * Math.Clamp(tm.GetFogAmount(), 0, 1) + AIR_RAIN * rain);
+	}
+
+	//------------------------------------------------------------------------------------------------
 	//! Daylight dimming for visible beams: 0 at night ... DAY_FADE_LEVELS (hidden) from sunrise to sunset
 	protected static int ComputeDayShift()
 	{
@@ -781,7 +888,7 @@ class IRB_LaserBeams
 
 	//------------------------------------------------------------------------------------------------
 	//! Lay out one outside laser from the pool: beam emitter -> spot (if known), glow, and the spot sparkle
-	protected static void DrawExternal(vector emitter, vector spot, bool beam, float scale)
+	protected static void DrawExternal(vector emitter, vector spot, bool beam, float scale, float power)
 	{
 		if (s_iExtUsed < 0)
 			return; // only valid during CollectLasers
@@ -851,12 +958,13 @@ class IRB_LaserBeams
 		s_Beam.m_iColour = 0;
 		s_Beam.m_fStart = 0;
 		s_Beam.m_fEnd = len;
-		s_Beam.m_fFadeStart = RANGE_IR_HIGH * FADE_START;
-		s_Beam.m_fLevel = LEVEL_IR_HIGH;
+		float reach = RANGE_IR_HIGH * Math.Pow(2, power / 8); // twice the power: 1.4 times as far
+		s_Beam.m_fFadeStart = reach * FADE_START;
+		s_Beam.m_fLevel = LEVEL_IR_HIGH - power * POWER_BEAM;
 		s_Beam.m_fSpread = SPREAD;
 		s_Beam.m_bGlow = camDist > SENSOR_NEAR;
 		s_Beam.m_fGlowDimmer = 0;
-		s_Beam.m_fGlowPower = 0;
+		s_Beam.m_fGlowPower = power;
 		s_Beam.m_fGlowLift = 0.3 + camDist * 0.002;
 		s_Beam.m_fGlowSight = 1.5 + camDist * 0.002;
 		float width = len * SPREAD;
@@ -866,15 +974,17 @@ class IRB_LaserBeams
 			width = width * scale;
 			s_Beam.m_fSpread = SPREAD * scale * 2 / IRB_Strip.WIDTH_SCALE;
 			s_Beam.m_fEnd = len + width;
-			s_Beam.m_fLevel = LEVEL_IR_HIGH - BIG_POWER + BIG_DIMMER + 4 * Math.Log2(scale); // brighter for its power, dimmer for its width
-			s_Beam.m_fGlowPower = BIG_POWER;
+			s_Beam.m_fLevel += 4 * Math.Log2(scale); // dimmer for its width
 			width = 0; // a small sparkle marks the spot from far off
 		}
 		else if (scale > 1)
 		{
+			// seen from beside its own turret: a plain beam, no glare
 			s_Beam.m_bGlow = false;
+			s_Beam.m_fLevel = LEVEL_IR_HIGH;
+			s_Beam.m_fGlowPower = 0;
 		}
-		s_Beam.m_fRange = s_Beam.m_fEnd * 10; // it does reach its spot: no dying out on the way
+		s_Beam.m_fRange = Math.Max(reach, s_Beam.m_fEnd * 1.25); // fades on the way for its power, but does reach its spot
 		PlaceSparkle(s_aExtParts[first + EXT_SPARKLE], spot, width);
 		LayLaser(GetGame().GetWorld(), mat, mat, s_aExtParts, s_aExtMesh, first, s_aExtBuilt, slot * IRB_Strip.BUILT_SIZE);
 
@@ -994,7 +1104,7 @@ class IRB_LaserBeams
 		x = x / off;
 		y = y / off;
 
-		float level = s_Beam.m_fLevel - IRB_Strip.BEAM_BRIGHTER;
+		float level = s_Beam.m_fLevel + IRB_Strip.BEAM_DIMMER + s_fAir + s_fNVDimmer;
 		IEntity strip = parts[first + IRB_Strip.STRIP];
 		if (IRB_Strip.NeedsBuild(built, builtFirst, off, along, s_Beam.m_fEnd, level, s_fPixel))
 		{
@@ -1032,7 +1142,7 @@ class IRB_LaserBeams
 	}
 
 	//------------------------------------------------------------------------------------------------
-	//! One RHS laser: raycast, then draw it up to the hit point
+	//! One RHS laser
 	static void DrawDevice(BaseWorld world, IEntity parent, RHS_LightEntity light, IRB_ELaserKind kind, array<IEntity> parts, array<ref Resource> meshes, int first, array<float> built, int builtFirst)
 	{
 		vector mat[4];
@@ -1040,15 +1150,83 @@ class IRB_LaserBeams
 		mat[0] = mat[0].Normalized();
 		mat[1] = mat[1].Normalized();
 		mat[2] = mat[2].Normalized(); // light forward axis
+		light.SetVolumeEffect(0, 0, 1); // the light's own shaft in rain and fog: a hard thin line down the middle of the beam
+		DrawBeam(world, parent, mat, light.GetRootParent(), kind, LaserColour(light, kind), parts, meshes, first, built, builtFirst);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! One laser of another system (see IRB_MountedLaser): its parts, then the beam. Returns beams shown.
+	protected static int UpdateMounted(BaseWorld world, IRB_MountedLaser laser, IEntity device, bool visibleOn)
+	{
+		IRB_ELaserKind kind = laser.GetKind();
+		bool seen = visibleOn;
+		if (kind != IRB_ELaserKind.VISIBLE)
+			seen = s_iIRMask != 0;
+
+		array<IEntity> parts = laser.m_aParts;
+		if (kind == IRB_ELaserKind.NONE || !seen)
+		{
+			HidePart(parts[IRB_Strip.STRIP]);
+			HidePart(parts[IRB_Strip.GLOW]);
+			return 0;
+		}
+
+		if (!parts[IRB_Strip.STRIP] || !parts[IRB_Strip.GLOW])
+		{
+			for (int n = 0; n < IRB_Strip.PARTS; n++)
+			{
+				if (parts[n])
+					SCR_EntityHelper.DeleteEntityAndChildren(parts[n]);
+				parts[n] = SpawnPart(device);
+				laser.m_aMesh[n] = null;
+			}
+			if (!parts[IRB_Strip.STRIP] || !parts[IRB_Strip.GLOW])
+				return 0;
+
+			laser.m_aBuilt[4] = -1; // new entities: they need their meshes again
+			laser.m_iMask = -1;
+		}
+
+		// IR beams follow the cameras that see IR; visible beams render everywhere
+		int mask = -1;
+		if (kind != IRB_ELaserKind.VISIBLE)
+			mask = s_iIRMask;
+		if (mask != laser.m_iMask)
+		{
+			parts[IRB_Strip.STRIP].SetCameraMask(mask);
+			parts[IRB_Strip.GLOW].SetCameraMask(mask);
+			laser.m_iMask = mask;
+		}
+
+		vector from;
+		vector dir;
+		vector right;
+		vector up;
+		laser.GetBeam(from, dir);
+		dir = dir.Normalized();
+		Axes(dir, right, up);
+		vector mat[4] = {right, up, dir, from};
+		int colour = 0; // NV is monochrome: IR only needs brightness
+		if (kind == IRB_ELaserKind.VISIBLE)
+			colour = laser.GetColour();
+		DrawBeam(world, device, mat, device.GetRootParent(), kind, colour, parts, laser.m_aMesh, 0, laser.m_aBuilt, 0);
+		return 1;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! One weapon laser: raycast, then draw it up to the hit point. mat: where it shines from in world space, unit
+	//! axes, along mat[2]. parent: what its parts ride on. shooter: not hit by the raycast
+	protected static void DrawBeam(BaseWorld world, IEntity parent, vector mat[4], IEntity shooter, IRB_ELaserKind kind, int colour, array<IEntity> parts, array<ref Resource> meshes, int first, array<float> built, int builtFirst)
+	{
 		float range = Range(kind);
 
 		s_Trace.Start = mat[3] + mat[2] * 0.05;
 		s_Trace.End = mat[3] + mat[2] * range;
 		s_Trace.Flags = TraceFlags.WORLD | TraceFlags.ENTS;
 		s_Trace.LayerMask = EPhysicsLayerPresets.Projectile;
-		s_Trace.Exclude = light.GetRootParent(); // shooter
+		s_Trace.Exclude = shooter;
 
-		s_Beam.m_iColour = LaserColour(light, kind);
+		s_Beam.m_iColour = colour;
 		s_Beam.m_fStart = BEAM_START;
 		s_Beam.m_fEnd = 0.05 + world.TraceMove(s_Trace, null) * (range - 0.05);
 		s_Beam.m_fRange = range;
@@ -1065,7 +1243,7 @@ class IRB_LaserBeams
 		s_Beam.m_fGlowLift = 0.05;
 		s_Beam.m_fGlowSight = 0.2;
 
-		// light pose relative to the device
+		// beam pose relative to what it rides on
 		vector parentMat[4];
 		parent.GetWorldTransform(parentMat);
 		vector local[4];

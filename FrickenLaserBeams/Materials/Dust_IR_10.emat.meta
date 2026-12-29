@@ -1,0 +1,7 @@
+MetaFileClass {
+ Name "{5DA288D1347DBF96}FrickenLaserBeams/Materials/Dust_IR_10.emat"
+ Configurations {
+  EMATResourceClass PC {
+  }
+ }
+}

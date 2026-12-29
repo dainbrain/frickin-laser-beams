@@ -1,0 +1,13 @@
+MatCommon {
+ Color 0 0 0 1
+ Emissive 1 1 1 1
+ EmissiveLV -9
+ ApplyAlbedoToEmissive 1
+ CastShadow 0
+ ReceiveShadow 0
+ BlendMode Additive
+ Sort translucent
+ SortBias 17
+ NoDecals 1
+ AlbedoMap "{434E878AFF8AE9B0}FrickenLaserBeams/Textures/Dust/Dust_00.edds"
+}
